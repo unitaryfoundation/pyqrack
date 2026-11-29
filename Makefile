@@ -30,7 +30,7 @@ build-deps:
 	rm -rf pyqrack/qrack_system/qrack_cl_precompile
 ifneq ($(OS),Windows_NT)
 ifeq ($(QRACK_PRESENT),)
-	git clone https://github.com/unitaryfund/qrack.git; cd qrack; git checkout 858f3cc3faa4f3f1e7ef773d49e210f0608d53f5; cd ..
+	git clone https://github.com/unitaryfund/qrack.git; cd qrack; git checkout 84485ec7995f195a57218d33f598bc675d9e2ef3; cd ..
 endif
 	mkdir -p qrack/build
 ifeq ($(UNAME_S),Linux)
@@ -42,9 +42,9 @@ endif
 endif
 ifeq ($(UNAME_S),Darwin)
 ifneq ($(filter $(UNAME_P),x86_64 i386),)
-	cd qrack/build; cmake -DFPPOW=6 -DENABLE_OPENCL=OFF -DENABLE_BLAS=OFF -DENABLE_CLBAST=OFF -DENABLE_CUDA=ON -DQBCAPPOW=10 -DBoost_INCLUDE_DIR=/opt/homebrew/include -DBoost_LIBRARY_DIRS=/opt/homebrew/lib ..; make qrack_pinvoke qrack_cl_precompile
+	cd qrack/build; cmake -DFPPOW=6 -DENABLE_OPENCL=OFF -DENABLE_BLAS=OFF -DENABLE_CUDA=ON -DQBCAPPOW=10 -DBoost_INCLUDE_DIR=/opt/homebrew/include -DBoost_LIBRARY_DIRS=/opt/homebrew/lib ..; make qrack_pinvoke qrack_cl_precompile
 else
-	cd qrack/build; cmake -DFPPOW=6 -DENABLE_OPENCL=OFF -DENABLE_BLAS=OFF -DENABLE_CLBAST=OFF -DENABLE_CUDA=ON -DENABLE_RDRAND=OFF -DENABLE_COMPLEX_X2=OFF -DENABLE_SSE3=OFF -DQBCAPPOW=10 -DBoost_INCLUDE_DIR=/opt/homebrew/include -DBoost_LIBRARY_DIRS=/opt/homebrew/lib ..; make qrack_pinvoke qrack_cl_precompile
+	cd qrack/build; cmake -DFPPOW=6 -DENABLE_OPENCL=OFF -DENABLE_BLAS=OFF -DENABLE_CUDA=ON -DENABLE_RDRAND=OFF -DENABLE_COMPLEX_X2=OFF -DENABLE_SSE3=OFF -DQBCAPPOW=10 -DBoost_INCLUDE_DIR=/opt/homebrew/include -DBoost_LIBRARY_DIRS=/opt/homebrew/lib ..; make qrack_pinvoke qrack_cl_precompile
 endif
 endif
 endif
