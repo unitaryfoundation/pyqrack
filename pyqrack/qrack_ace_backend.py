@@ -52,22 +52,27 @@ class LHVQubit:
     def reset(self):
         self.bloch = [0.0, 0.0, 1.0]
 
+    # Exact Bloch-vector actions (each Pauli is a pi rotation about its own
+    # axis, flipping the other two components; H swaps X and Z and flips Y).
+    # The previous versions flipped only one component (and h() was a
+    # 45-degree rotation that is not its own inverse), so correct()'s
+    # h()...h() phase sandwich did not restore the proxy.
+
     def h(self):
-        # Hadamard: rotate around Y-axis then X-axis (simplified for LHV)
         x, y, z = self.bloch
-        self.bloch = [(x + z) / math.sqrt(2), y, (z - x) / math.sqrt(2)]
+        self.bloch = [z, -y, x]
 
     def x(self):
         x, y, z = self.bloch
-        self.bloch = [x, y, -z]
+        self.bloch = [x, -y, -z]
 
     def y(self):
         x, y, z = self.bloch
-        self.bloch = [-x, y, z]
+        self.bloch = [-x, y, -z]
 
     def z(self):
         x, y, z = self.bloch
-        self.bloch = [x, -y, z]
+        self.bloch = [-x, -y, z]
 
     def rx(self, theta):
         # Rotate Bloch vector around X-axis by angle theta
@@ -204,8 +209,18 @@ def _cpauli_lhv(prob, targ, axis, anti, theta=math.pi):
     # Control influence is (1 - ctrl.bloch[2]) / 2 = P(|1⟩)
     # BUT we avoid collapse by using the expectation value:
     control_influence = (1 - prob) if anti else prob
+    control_influence = min(1.0, max(0.0, control_influence))
 
-    effective_theta = control_influence * theta
+    # Angle that reproduces the controlled-Pauli's mixture, not a linear
+    # fraction of theta. Applying the Pauli with probability p scales the
+    # target's Bloch components off the Pauli's axis by (1 - 2p); a rotation
+    # by phi about that axis scales the component it starts in by cos(phi).
+    # So cos(phi) = 1 - 2p, i.e. phi = 2*asin(sqrt(p)): e.g. a fresh |0>
+    # target ends at P(1) = p exactly, where the old linear rule
+    # (phi = p*pi) gave sin^2(p*pi/2) (0.146 at p = 0.25), matching only at
+    # p = 0, 1/2, 1. (Exact for theta = pi, the only value ever passed;
+    # other theta scale proportionally.)
+    effective_theta = 2 * math.asin(math.sqrt(control_influence)) * (theta / math.pi)
 
     # Apply partial rotation to target qubit:
     if axis == Pauli.PauliX:
@@ -264,6 +279,7 @@ class QrackAceBackend:
         is_error_detection=True,
         is_boundary_repetition_code=True,
         use_crossbars=True,
+        shadow_condition_depth=3,
         to_clone=None,
     ):
         if to_clone:
@@ -276,6 +292,7 @@ class QrackAceBackend:
             is_error_detection = to_clone.is_error_detection
             is_boundary_repetition_code = to_clone.is_boundary_repetition_code
             use_crossbars = to_clone.use_crossbars
+            shadow_condition_depth = to_clone.shadow_condition_depth
         if qubit_count < 0:
             qubit_count = 0
         if long_range_columns < 0:
@@ -301,6 +318,12 @@ class QrackAceBackend:
         # connectivity value on top of the classical LHV proxy, so it's
         # kept available for exactly that regime rather than discarded.
         self.use_crossbars = use_crossbars
+        # Conditional shadow coupling (see _pauli_shadow): how many "witness"
+        # qubits a cross-simulator shadow gate may condition its control on.
+        # Default 3, the depth Rudolph & Holmes found best for accuracy per
+        # cost; 0 restores the original marginal-threshold shadow exactly.
+        self.shadow_condition_depth = max(0, int(shadow_condition_depth))
+        self._replica_owner = None
         self.is_boundary_repetition_code = is_boundary_repetition_code
 
         if Qrack.fppow < 5:
@@ -743,32 +766,148 @@ class QrackAceBackend:
     def _anti_cz_shadow(self, c, t):
         self._anti_shadow_wrap(c, t, self._cz_shadow)
 
-    def _cx_shadow(self, c, t):
-        p = self.sim[c[0]].prob(c[1]) if isinstance(c, tuple) else c.prob()
+    def _shadow_decide(self, p):
+        # Marginal-threshold decision, with a genuine tie broken at random.
         if abs(p - 0.5) <= self._epsilon:
-            apply = random.random() < 0.5
+            return random.random() < 0.5
+        return p > 0.5
+
+    def _owner_of(self, replica):
+        # Logical (user-facing) qubit that owns a physical (sim_id, idx)
+        # replica. Cached; swap() invalidates the cache when it relabels.
+        if self._replica_owner is None:
+            self._replica_owner = {}
+            for lq in range(self.num_qubits()):
+                for b in self.qubits[lq]:
+                    self._replica_owner[b] = lq
+        return self._replica_owner.get(replica)
+
+    def _shadow_witnesses(self, c, t):
+        # Witnesses for conditioning a shadow gate from control replica c (in
+        # simulator S1) onto target replica t (in simulator S2): logical
+        # qubits, other than the control's and target's own, that have a real
+        # replica in BOTH S1 and S2. In S1 a witness's correlation with the
+        # control is held exactly; in S2 its replica can carry that
+        # correlation over to the target coherently. Nearest witnesses on the
+        # grid (to the control) first, up to shadow_condition_depth -- the
+        # same "nearest few qubits" rule as the conditional closure of
+        # Rudolph & Holmes (see _pauli_shadow).
+        lq_c = self._owner_of(c)
+        lq_t = self._owner_of(t)
+        if lq_c is None:
+            return []
+        s1, s2 = c[0], t[0]
+        rc, cc = lq_c // self._row_length, lq_c % self._row_length
+        found = []
+        for lq in range(self.num_qubits()):
+            if lq in (lq_c, lq_t):
+                continue
+            hq = self.qubits[lq]
+            if len(hq) < 2:
+                continue
+            i1 = next((i for i, b in enumerate(hq) if b[0] == s1), None)
+            i2 = next((i for i, b in enumerate(hq) if b[0] == s2), None)
+            if (i1 is None) or (i2 is None):
+                continue
+            # Both copies must be current: a stale copy (one the authority
+            # record excludes) would carry a wrong correlation across.
+            fresh = self._authority.get(lq)
+            if fresh and ((i1 not in fresh) or (i2 not in fresh)):
+                continue
+            r1, r2 = hq[i1], hq[i2]
+            r, col = lq // self._row_length, lq % self._row_length
+            dist = abs(r - rc) + abs(col - cc)
+            found.append((dist, lq, r1[1], r2[1]))
+        found.sort()
+        return [(i1, i2) for _, _, i1, i2 in found[: self.shadow_condition_depth]]
+
+    def _pauli_shadow(self, c, t, pauli):
+        # Classical shadow of a controlled-X/Y from control replica c onto a
+        # target replica t that shares no simulator with c.
+        #
+        # Original rule (shadow_condition_depth == 0, and the fallback for
+        # LHV operands or when no witness exists): apply the Pauli to t iff
+        # the control's MARGINAL P(1) > 1/2.
+        #
+        # Conditional rule (shadow_condition_depth > 0), adapted from the
+        # "conditional closure" of Patchwork Propagation: M. S. Rudolph and
+        # Z. Holmes, "Exploiting system geometry and spatial Markovianity to
+        # simulate quantum circuits," arXiv:2612.06180
+        # (https://github.com/MSRudolph/PatchworkPropagation.jl, MIT License).
+        # There, a quantity outside the patches is estimated by its
+        # conditional expectation given a few nearby qubits, read from the
+        # patch that holds them, falling back to the unconditional value
+        # where the conditioning outcome has (nearly) no weight. Here, the
+        # control's conditional probability P(c=1 | W=w) is read EXACTLY from
+        # the control's own simulator S1, for every outcome w of up to
+        # shadow_condition_depth witness qubits W that also have replicas in
+        # the target's simulator S2. The yes/no shadow decision is then made
+        # separately per witness outcome and applied in S2 as a witness-
+        # controlled Pauli on t. So, if the control is correlated with its
+        # neighbours, the target's shadow inherits that correlation
+        # coherently, instead of a single decision from the bare marginal
+        # (which reads 1/2, and coin-flips, for e.g. a control in a Bell pair
+        # with a witness). With no correlation, every per-outcome decision
+        # equals the marginal decision, and this reduces to the original
+        # rule. (ACE's decision stays a hard decision per branch; no code is
+        # copied from PatchworkPropagation.jl, only the idea.)
+        if isinstance(t, tuple):
+            sim_t = self.sim[t[0]]
+            gate = sim_t.x if pauli == Pauli.PauliX else sim_t.y
         else:
-            apply = p > 0.5
-        if apply:
-            if isinstance(t, tuple):
-                self.sim[t[0]].x(t[1])
+            gate = t.x if pauli == Pauli.PauliX else t.y
+
+        if not isinstance(c, tuple):
+            if self._shadow_decide(c.prob()):
+                gate() if not isinstance(t, tuple) else gate(t[1])
+            return
+
+        sim_c = self.sim[c[0]]
+        p = sim_c.prob(c[1])
+
+        witnesses = []
+        if (self.shadow_condition_depth > 0) and isinstance(t, tuple) and (c[0] != t[0]):
+            witnesses = self._shadow_witnesses(c, t)
+
+        if not witnesses:
+            if self._shadow_decide(p):
+                gate(t[1]) if isinstance(t, tuple) else gate()
+            return
+
+        w1 = [w[0] for w in witnesses]
+        w2 = [w[1] for w in witnesses]
+        k = len(witnesses)
+        decisions = []
+        for w in range(1 << k):
+            bits = [bool((w >> j) & 1) for j in range(k)]
+            p_w = sim_c.prob_perm(w1, bits)
+            if p_w > self._ps_epsilon:
+                p_cond = sim_c.prob_perm([c[1]] + w1, [True] + bits) / p_w
+                p_cond = min(1.0, max(0.0, p_cond))
             else:
-                t.x()
+                # (Nearly) unreachable witness outcome: unconditional value.
+                p_cond = p
+            decisions.append(self._shadow_decide(p_cond))
+
+        if all(decisions):
+            gate(t[1])
+            return
+        if not any(decisions):
+            return
+
+        m = [0, 1, 1, 0] if pauli == Pauli.PauliX else [0, -1j, 1j, 0]
+        for w, d in enumerate(decisions):
+            if d:
+                sim_t.ucmtrx(w2, m, t[1], w)
+
+    def _cx_shadow(self, c, t):
+        self._pauli_shadow(c, t, Pauli.PauliX)
 
     def _anti_cx_shadow(self, c, t):
         self._anti_shadow_wrap(c, t, self._cx_shadow)
 
     def _cy_shadow(self, c, t):
-        p = self.sim[c[0]].prob(c[1]) if isinstance(c, tuple) else c.prob()
-        if abs(p - 0.5) <= self._epsilon:
-            apply = random.random() < 0.5
-        else:
-            apply = p > 0.5
-        if apply:
-            if isinstance(t, tuple):
-                self.sim[t[0]].y(t[1])
-            else:
-                t.y()
+        self._pauli_shadow(c, t, Pauli.PauliY)
 
     def _anti_cy_shadow(self, c, t):
         self._anti_shadow_wrap(c, t, self._cy_shadow)
@@ -2134,6 +2273,7 @@ class QrackAceBackend:
             # replica-list object, so swapping which index points to
             # which object IS the swap -- no separate content to copy.
             self.qubits[lq1], self.qubits[lq2] = self.qubits[lq2], self.qubits[lq1]
+            self._replica_owner = None
 
             lhv1 = self.lhv.pop(lq1, None)
             lhv2 = self.lhv.pop(lq2, None)
