@@ -877,16 +877,28 @@ class QrackAceBackend:
         w1 = [w[0] for w in witnesses]
         w2 = [w[1] for w in witnesses]
         k = len(witnesses)
+        # Conditionals by sequential post-selection on clones, using only
+        # single-qubit prob()/force_m(): this keeps QUnit's separable shards
+        # apart, where a joint prob_perm() over them merges them into one ket
+        # (measured ~4000x slower per seam gate on a 30-qubit grid).
         decisions = []
         for w in range(1 << k):
-            bits = [bool((w >> j) & 1) for j in range(k)]
-            p_w = sim_c.prob_perm(w1, bits)
+            p_w = 1.0
+            sc = sim_c.clone()
+            for j in range(k):
+                bit = bool((w >> j) & 1)
+                pj = sc.prob(w1[j])
+                pj = pj if bit else 1.0 - pj
+                p_w *= pj
+                if p_w <= self._ps_epsilon:
+                    break
+                sc.force_m(w1[j], bit)
             if p_w > self._ps_epsilon:
-                p_cond = sim_c.prob_perm([c[1]] + w1, [True] + bits) / p_w
-                p_cond = min(1.0, max(0.0, p_cond))
+                p_cond = min(1.0, max(0.0, sc.prob(c[1])))
             else:
                 # (Nearly) unreachable witness outcome: unconditional value.
                 p_cond = p
+            del sc
             decisions.append(self._shadow_decide(p_cond))
 
         if all(decisions):
