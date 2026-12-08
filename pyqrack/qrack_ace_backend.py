@@ -2450,35 +2450,10 @@ class QrackAceBackend:
 
             return
 
-        anc_and = None
-        if (not self.is_boundary_repetition_code) and self.is_error_detection and (not self._in_gadget_capture):
-            found = False
-            anc_sim = hq1[0][0]
-            t_sims = {y[0] for y in hqt if y[0] >= 0}
-            for x in hq1:
-                if (x[0] < 0) or (x[0] not in t_sims):
-                    continue
-                anc_sim = x[0]
-                for y in hq2:
-                    if (y[0] < 0) or (y[0] not in t_sims):
-                        continue
-                    if anc_sim == y[0]:
-                        found = True
-                        break
-                if found:
-                    break
-            self._in_gadget_capture = True
-            anc_and = self.detect_ancilla_lq[anc_sim]
-            self.cx(t, anc_and)
-            c1_idx = next((r[1] for r in hq1 if r[0] == anc_sim), None)
-            c2_idx = next((r[1] for r in hq2 if r[0] == anc_sim), None)
-            if (c1_idx is not None) and (c2_idx is not None):
-                _, anc_and_idx = self.qubits[anc_and][0]
-                self.sim[anc_sim].mcx([c1_idx, c2_idx], anc_and_idx)
-            else:
-                self.ccx(c1, c2, anc_and)
-            self._in_gadget_capture = False
-
+        # (No error-detection gadget here: this path only runs when every
+        # target replica shares a simulator with a replica of each control,
+        # so the gate below is a real, exact mcx in every case. Measured: the
+        # former ancilla check changed nothing, at the sampling floor.)
         self.correct(c1)
         self.correct(c2)
 
@@ -2486,21 +2461,6 @@ class QrackAceBackend:
             self.sim[b1[0]].mcx([b1[1], b2[1]], bt[1])
 
         self.correct(t)
-
-        if anc_and is not None:
-            self._in_gadget_capture = True
-            self.cx(t, anc_and)
-            anc_sim, anc_idx = self.qubits[anc_and][0]
-            p = self.sim[anc_sim].prob(anc_idx)
-            p = 1.0 - p
-            if self._ps_epsilon >= p:
-                b = self.m(anc_and)
-            else:
-                b = self.force_m(anc_and, False)
-            if b:
-                self.x(anc_and)
-                self.x(t)
-            self._in_gadget_capture = False
 
     def ccz(self, c1, c2, t):
         self.h(t)
@@ -3078,7 +3038,7 @@ class QrackAceBackend:
     # flagged nearly every qubit as "boundary." Here, with direct access to
     # self._unpack(), the real criterion (len(self._unpack(q)) > 1) is used
     # instead.
-    def get_target(self, description=None, error_2q=0.5):
+    def get_target(self, description=None, error_2q=None):
         """Build a qiskit Target describing this backend's gate set and
         connectivity, so it can be used with qiskit.transpile() directly --
         with or without the separate Qiskit BackendV2 wrapper.
@@ -3150,23 +3110,32 @@ class QrackAceBackend:
             if len(hq) == 1:
                 bulk.append(q)
         coupling_map = self.get_logical_coupling_map()
-        if coupling_map:
-            pair_props = {
-                (a, b): InstructionProperties() if (a in bulk) and (b in bulk) else InstructionProperties(error=error_2q) for a, b in coupling_map
-            }
-        else:
-            pair_props = {
-                (a, b): InstructionProperties()
-                for a in range(n)
-                for b in range(n)
-                if a != b
-            }
 
-        tgt.add_instruction(CXGate(), pair_props)
-        tgt.add_instruction(CYGate(), pair_props)
-        tgt.add_instruction(CZGate(), pair_props)
-        tgt.add_instruction(SwapGate(), pair_props)
-        tgt.add_instruction(iSwapGate(), pair_props)
+        def _pair_props(gate):
+            # error_2q=None (default): each pair's measured error for this gate
+            # (coupler_error, the same channels as create_noise_model). A number
+            # reproduces the old flat rate on every non-exact pair.
+            if not coupling_map:
+                return {
+                    (a, b): InstructionProperties()
+                    for a in range(n)
+                    for b in range(n)
+                    if a != b
+                }
+            props = {}
+            for a, b in coupling_map:
+                if error_2q is None:
+                    err = self.coupler_error(a, b, gate)
+                else:
+                    err = 0.0 if (len(self.qubits[a]) > 1) == (len(self.qubits[b]) > 1) else error_2q
+                props[(a, b)] = InstructionProperties(error=err) if err > 0 else InstructionProperties()
+            return props
+
+        tgt.add_instruction(CXGate(), _pair_props("cx"))
+        tgt.add_instruction(CYGate(), _pair_props("cy"))
+        tgt.add_instruction(CZGate(), _pair_props("cz"))
+        tgt.add_instruction(SwapGate(), _pair_props("swap"))
+        tgt.add_instruction(iSwapGate(), _pair_props("iswap"))
 
         # --- 3-qubit gates: intra-patch, all-bulk triples only ---
         # ccx/ccz/cswap (and, by extension, mcx/mcy/mcz beyond a single
@@ -3209,232 +3178,170 @@ class QrackAceBackend:
 
         return tgt
 
-    # Designed by Dan, Elara (ChatGPT), and (Anthropic) Claude:
-    def create_noise_model(self, x=0.25, y=0.25):
+    # --- Noise model -----------------------------------------------------
+    #
+    # Measured, not derived. Each coupling-map pair class was characterised
+    # by Choi-state Pauli-twirled process tomography (Dan Strano and
+    # Anthropic Claude, December 2026): each gate qubit is first entangled
+    # with a reference qubit through an EXACT coupler (a same-simulator bulk
+    # neighbour, or a same-wall seam partner; verified to give perfect Bell
+    # pairs), the gate under test is applied, and the 15 non-trivial 4-qubit
+    # stabilizers are measured. A Walsh-Hadamard transform of the resulting
+    # Pauli eigenvalues gives the 2-qubit Pauli channel after the gate.
+    # Product-state inputs do NOT show these errors (the replica that
+    # received the real gate answers a direct readout); the channel is what
+    # LATER gates and correlations see. Measured on a 6x6 torus with the
+    # default options (long_range_columns=4, long_range_rows=4, crossbars,
+    # boundary repetition code), 3 disjoint pairs per class, 1000 shots per
+    # stabilizer; entries below 0.01 (sampling noise) were dropped and the
+    # rest rescaled to the measured total. Pair-to-pair spread of the total
+    # within a class was up to +-0.06 for bulk-to-seam pairs.
+    #
+    # Findings the tables encode:
+    #  * Bulk-bulk pairs (always one simulator in the coupling map) and
+    #    seam-seam pairs (including different walls sharing one simulator)
+    #    are exact: no error.
+    #  * Bulk-seam pairs carry the error, on the seam qubit. As a CONTROL
+    #    the seam qubit keeps its Z basis and loses its X basis (mostly Z
+    #    error, ~0.2). As a TARGET it takes an error of the gate's own type
+    #    plus a depolarising remainder. swap/iswap leave the seam qubit
+    #    close to depolarised (~0.35-0.39).
+    #  * is_error_detection (with the repetition code on) only changes
+    #    cy/cz/acy/acz (rewritten as an S/H-conjugated cx), swap and iswap;
+    #    it has no effect on cx, and the ancillas it allocates are unused. The
+    #    cz rewrite is a better decomposition, not detection: with it off, a
+    #    bulk -> seam cz measured 0.34 (edge) and 0.50 (corner) instead of
+    #    0.25 and 0.21 (one pair each). Those native-shadow tables were not completed, so the
+    #    rewrite's tables are used in both settings (an underestimate for
+    #    is_error_detection=False).
+    #  * With is_boundary_repetition_code=False the channels are different
+    #    and were only coarsely measured (cx/cz): a 2-qubit depolarising
+    #    channel of the measured average strength is used there.
+    #  * SDRP (set_sdrp) truncation was not characterised; the previous
+    #    heuristic (2-qubit depolarising, 1 - (1 - sdrp/2)**shared_fraction)
+    #    is retained for it, on every coupler.
+    #
+    # Keys: (gate, seam position, seam kind). seam position "b" means the
+    # pair (a, b) is bulk -> seam; "a" means seam -> bulk. Seam kind "edge"
+    # is a 3-replica seam qubit, "corner" a 5-replica one (2 and 4 replicas,
+    # without crossbars, are mapped to edge and corner; not separately
+    # characterised). Pauli labels are written (a, b): first character on
+    # a, second on b.
+    _SEAM_CHANNELS = {
+        ("cx", "a", "corner"): {"ZI": 0.059, "YI": 0.051, "XI": 0.049, "ZX": 0.031, "XZ": 0.015, "YZ": 0.014, "IX": 0.01},
+        ("cx", "a", "edge"): {"ZI": 0.213, "XI": 0.023, "ZX": 0.012},
+        ("cx", "b", "corner"): {"IZ": 0.053, "IX": 0.049, "IY": 0.043, "ZX": 0.036, "ZI": 0.032, "YX": 0.009},
+        ("cx", "b", "edge"): {"IX": 0.092, "ZX": 0.048, "IZ": 0.046, "IY": 0.035, "ZI": 0.03},
+        ("cy", "a", "corner"): {"ZI": 0.085, "YI": 0.038, "XI": 0.029, "YX": 0.019, "ZY": 0.017, "IY": 0.01, "XZ": 0.009, "XX": 0.008},
+        ("cy", "a", "edge"): {"ZI": 0.189, "XI": 0.024, "XZ": 0.014, "YI": 0.01, "ZY": 0.009},
+        ("cy", "b", "corner"): {"IY": 0.066, "IZ": 0.053, "ZY": 0.042, "ZI": 0.039, "IX": 0.028},
+        ("cy", "b", "edge"): {"IY": 0.086, "ZY": 0.052, "IZ": 0.047, "IX": 0.033, "ZI": 0.024},
+        ("cz", "a", "corner"): {"ZI": 0.091, "ZZ": 0.031, "YI": 0.024, "XI": 0.023, "IZ": 0.017},
+        ("cz", "a", "edge"): {"ZI": 0.209, "ZZ": 0.014, "YI": 0.012},
+        ("cz", "b", "corner"): {"IZ": 0.093, "IY": 0.039, "ZI": 0.027, "ZZ": 0.02, "IX": 0.016, "YZ": 0.009, "XY": 0.007},
+        ("cz", "b", "edge"): {"IZ": 0.106, "IY": 0.04, "IX": 0.032, "XX": 0.026, "ZZ": 0.016, "YX": 0.015, "XY": 0.008, "YY": 0.008},
+        ("iswap", "a", "corner"): {"YI": 0.113, "XI": 0.109, "ZI": 0.071, "ZZ": 0.034},
+        ("iswap", "a", "edge"): {"YI": 0.125, "XI": 0.12, "ZI": 0.111, "ZZ": 0.012},
+        ("iswap", "b", "corner"): {"IY": 0.114, "IX": 0.11, "IZ": 0.062, "ZZ": 0.028, "ZX": 0.01, "XX": 0.009, "YY": 0.008},
+        ("iswap", "b", "edge"): {"IY": 0.127, "IX": 0.114, "IZ": 0.081, "ZZ": 0.021},
+        ("swap", "a", "corner"): {"YI": 0.129, "XI": 0.126, "ZI": 0.125},
+        ("swap", "a", "edge"): {"YI": 0.127, "ZI": 0.127, "XI": 0.123},
+        ("swap", "b", "corner"): {"IZ": 0.13, "IY": 0.128, "IX": 0.123},
+        ("swap", "b", "edge"): {"IX": 0.13, "IY": 0.128, "IZ": 0.116, "ZY": 0.014},
+    }
+
+    # Calibration of the overall strength (same Dec 2026 study). The tables
+    # above are the channel a bulk-seam gate leaves when the seam qubit is
+    # already correlated with another seam qubit (the Choi references are
+    # seam partners): the heaviest-error context. In whole-lattice random
+    # Clifford circuits (36-qubit torus, defaults; 2-5 layers of random
+    # 1-qubit Cliffords and a random matching of cx/cz couplers), measuring
+    # the circuit's own low-weight output stabilizers U Z_q U^dagger on ACE:
+    #  * ACE's errors are sparse and context-dependent: most stabilizers come
+    #    out perfect (89% at 2 layers, 67% at 4) and a few fail badly. Circuits
+    #    confined to one patch, or with a single seam qubit carrying
+    #    information between two patches, were exact; errors need two or more
+    #    seam qubits whose correlation crosses simulators after a bulk-seam
+    #    gate. Mirror (U then U^dagger) circuits are always exact: the shadow
+    #    operations undo themselves, so mirror benchmarks cannot see them.
+    #  * A per-gate stochastic Pauli model can reproduce the AVERAGE decay but
+    #    not which correlations fail. The strength matching ACE's mean
+    #    stabilizer value was ~0.25 at 2-3 layers, ~0.32 at 4 and ~0.38 at 5
+    #    (rising slowly with depth); the default below sits in that range.
+    #    The previous model at x=y=0.25 matched the average about as well;
+    #    at x=y=0.5 (the provider default) it overstated errors about 2x.
+    NOISE_MODEL_STRENGTH = 0.3
+
+    # Repetition code off: measured average total error (cx/cz), by seam kind.
+    _SEAM_DEPOLARIZING_NO_REP = {"edge": 0.19, "corner": 0.56}
+
+    def _coupler_channel(self, a, b, gate):
+        """Measured 2-qubit Pauli channel {label_ab: probability} after gate
+        on coupling-map pair (a, b), or {} for an exact coupler."""
+        la = len(self.qubits[a])
+        lb = len(self.qubits[b])
+        if (la > 1) == (lb > 1):
+            # bulk-bulk (one simulator) or seam-seam: exact
+            return {}
+        position = "a" if la > 1 else "b"
+        n_rep = la if la > 1 else lb
+        kind = "edge" if n_rep <= 3 else "corner"
+        if not self.is_boundary_repetition_code:
+            p = QrackAceBackend._SEAM_DEPOLARIZING_NO_REP[kind]
+            labels = [x + y for x in "IXYZ" for y in "IXYZ" if x + y != "II"]
+            return {lab: p / 15 for lab in labels}
+        return dict(QrackAceBackend._SEAM_CHANNELS.get((gate, position, kind), {}))
+
+    def _sdrp_error(self, a, b):
+        if self._sdrp <= 0:
+            return 0.0
+        sa = {x[0] for x in self.qubits[a]}
+        sb = {x[0] for x in self.qubits[b]}
+        shared = len(sa & sb) / len(sa | sb)
+        return 1.0 - (1.0 - self._sdrp / 2) ** shared
+
+    def coupler_error(self, a, b, gate="cx", strength=None):
+        """Total error probability of gate on coupling-map pair (a, b), from
+        the same measured channels the noise model uses (for transpiler
+        targets and routing)."""
+        if strength is None:
+            strength = QrackAceBackend.NOISE_MODEL_STRENGTH
+        p = strength * sum(self._coupler_channel(a, b, gate).values())
+        s = self._sdrp_error(a, b)
+        return 1.0 - (1.0 - p) * (1.0 - s)
+
+    def create_noise_model(self, x=None, y=None, strength=None):
+        """Qiskit Aer NoiseModel for this backend's coupling map: the measured
+        seam-coupler Pauli channels (see the tables above) on cx, cy, cz,
+        swap and iswap, scaled by strength. Single-qubit gates, measurement,
+        and couplers inside one simulator or between seam qubits are exact.
+
+        strength scales every channel (default NOISE_MODEL_STRENGTH; see the
+        note there: ACE's error per gate grows with circuit depth). x and y
+        (the former infidelity and damping placeholders) are accepted for
+        backward compatibility and ignored."""
+        if strength is None:
+            strength = QrackAceBackend.NOISE_MODEL_STRENGTH
         if not _IS_QISKIT_AER_AVAILABLE:
             raise RuntimeError(
                 "Before trying to run_qiskit_circuit() with QrackAceBackend, you must install Qiskit Aer!"
             )
         noise_model = NoiseModel()
-
-        def _uncommon_sim_fraction(lq1, lq2):
-            sims1 = {qb[0] for qb in self.qubits[lq1]}
-            sims2 = {qb[0] for qb in self.qubits[lq2]}
-
-            return len(sims1 ^ sims2) / len(sims1.union(sims2))
-
-        coupling_map = self.get_logical_coupling_map()
-
-        # Error-detection damping (cx/cy/cz; swap/iswap handled
-        # separately below): the current gadget structurally requires
-        # lq1 (== "a" for a given coupling_map entry, since a always
-        # plays the control's role for that entry -- confirmed against
-        # _cpauli's own convention) to be a multi-replica (boundary)
-        # qubit -- see _cpauli: anc1 (the control-invariance capture) is
-        # unconditional but structurally trivial for a single-replica
-        # control (correct() is already a no-op there, nothing for the
-        # gadget to protect against), and anc2 (the target-value
-        # verification against the CX/ACX-predicted output) is
-        # explicitly gated on len(hq1) > 1. Both halves are gated the
-        # same, simple way: whether a itself is boundary. This replaces
-        # an older version keyed on _uncommon_sim_fraction(lq1,lq2)==0
-        # ("does this pair share a simulator"), which matched an EARLIER
-        # gadget that wrapped gate_fn alone and only ever ran on the
-        # real (same-sim) branch -- that gadget was subsequently proven
-        # a mathematically guaranteed no-op (gate_fn structurally never
-        # touches its control's Z-value regardless of the control's
-        # incoming state, verified directly to floating-point
-        # precision) and replaced with the current mechanism, which
-        # doesn't care whether a and b share a simulator at all: the
-        # nested cx(lq1, anc) capture goes through the full logical
-        # coupling machinery (shadow or real, whichever applies) and
-        # works the same way regardless. So this is checked directly,
-        # per pair, from len(self.qubits[a]) -- no precomputed set
-        # needed.
-
-        # This factor is a theory-derived placeholder, not an empirical
-        # fit -- deliberately, per instruction not to chase a regression
-        # right now. It reflects that the gadget's control-invariance
-        # check is a Z-basis check: it exactly catches the X/Y-type
-        # disturbances that would degrade a Z-basis .prob() reading (the
-        # only thing _cz_shadow's decision actually depends on), while a
-        # Z-type disturbance on the control doesn't degrade that reading
-        # in the first place and so was never a threat to the shadow
-        # decision to begin with. That argument alone would suggest
-        # damping close to the full X/Y-type share of the channel -- but
-        # this is a STRUCTURAL possibility (the control CAN be swept
-        # clean somewhere in the map), not a per-execution guarantee that
-        # it WAS, before any specific shadow read in a specific circuit.
-        # 0.5 is a deliberately conservative middle estimate given that
-        # gap, not a derived bound; replace with a fitted value once (or
-        # if) empirical calibration against real XEB data happens.
-        # _ERROR_DETECTION_DAMPING = 0.5
-        # (Use "y" instead.)
-
-        for a, b in coupling_map:
-            u = _uncommon_sim_fraction(a, b)
-            c = 1 - u
-
-            sp = (1 - self._sdrp / 2) ** c
-            p = (1 - x) ** u
-            d = 1 - ((1 - y) ** u)
-
-            # cx/cy/cz: single-qubit, TARGET-only error, with the gate's
-            # own generator as the Pauli type -- derived directly from
-            # _cz_shadow's source (only ever calls .z() on the target; the
-            # control is only ever read via .prob(), never gated) and
-            # confirmed empirically: control showed exactly 0.00000
-            # Z-basis error across 36 trials, and each gate's target
-            # showed the predicted basis-asymmetric disturbance (CZ:
-            # X-basis err 2.7x Z-basis; CX: Z-basis err 2.3x X-basis,
-            # the exact reverse; CY: comparable in both, as expected for
-            # a Y-type error). Aer requires the error's qubit-count to
-            # match the gate's, so this is expressed as a 2-qubit Pauli
-            # string with explicit I on the control's position -- 'ZI'/
-            # 'XI'/'YI' with qubits=[a, b] puts the error on b (Qiskit's
-            # Pauli-string convention is big-endian relative to the qubit
-            # list: the LAST qubit corresponds to the LEFTMOST character).
-            p_shadow_ccz = 1 - sp * p
-            if self.is_error_detection and len(self.qubits[a]) > 1:
-                # a is the control for this pair (_cpauli(lq1=a, lq2=b,
-                # ...) is always called with a as the coupling source).
-                # Both gadget halves that protect this pair (anc1 on a,
-                # anc2 verifying b) are structurally live exactly when a
-                # itself is boundary -- see the comment above this loop.
-                # Damp accordingly.
-                p_shadow_ccz *= d
-            noise_model.add_quantum_error(
-                pauli_error([("ZI", p_shadow_ccz), ("II", 1 - p_shadow_ccz)]), "cz", [a, b]
-            )
-            noise_model.add_quantum_error(
-                pauli_error([("XI", p_shadow_ccz), ("II", 1 - p_shadow_ccz)]), "cx", [a, b]
-            )
-            noise_model.add_quantum_error(
-                pauli_error([("YI", p_shadow_ccz), ("II", 1 - p_shadow_ccz)]), "cy", [a, b]
-            )
-
-            # swap: Z-type (phase-flip) error confined to whichever side
-            # is the boundary (multi-replica) qubit -- the sandwiched
-            # swap implementation's two _cx_shadow calls on that qubit,
-            # with nothing in between that mixes Z/X basis. No sp term:
-            # the matched-replica portion of ANY swap is a native index
-            # relabeling with zero truncation opportunity, unlike cx/cy/cz
-            # which retain a real SDRP-driven common-fraction cost even
-            # when not crossing simulators. Two consecutive Z-errors
-            # cancel (Z . Z = I), so they XOR-compose as 2*p*(1-p), NOT
-            # OR-compose as 1-p**2 the way an earlier formula assumed --
-            # these diverge substantially away from p~1 (e.g. p=0.5:
-            # 0.5 vs 0.75; p=0.1: 0.18 vs 0.99).
-            #
-            # Error type re-verified directly against THIS file (the
-            # gadget mechanics changed substantially since the type was
-            # first derived -- swap()'s own cross-check gadget, the
-            # correct()-skip-during-capture fix, and the post-selection
-            # floor threshold are all new), to make sure none of that
-            # changed the underlying picture. It hasn't: _cx_shadow
-            # itself is untouched by any of it. Reading the LOGICAL
-            # prob(lq) still tells you nothing (0.00000 deviation in
-            # both bases on a single isolated swap, gadget on or off --
-            # it calls correct() internally and reconciles across every
-            # replica, the same masking this file has run into more than
-            # once). Reading the RAW, non-matching replica directly
-            # (bypassing that reconciliation) gives a clean, deterministic
-            # result, confirmed on both non-matching replicas, WITH
-            # is_error_detection on and off alike: Z-basis deviation
-            # exactly 0.0, X-basis deviation exactly 1.0. X-basis
-            # disturbance means the error is Z-type, not X-type -- and
-            # this has a direct mechanical explanation: _cx_shadow is a
-            # Z-basis-only approximation (a .prob()-based decision
-            # updating the target's Z-population, the same way a real
-            # CNOT's classical truth table would), with no mechanism to
-            # preserve or transfer genuine X-basis coherence to a
-            # non-matching replica -- that coherence is structurally,
-            # completely lost there, while the Z-population it's built to
-            # track comes through exactly. (This is also, incidentally,
-            # why a Z-basis-only correction gadget is the right design
-            # here, not a missing feature: the non-matching replicas have
-            # no genuine X-basis fact for an X-basis check to test in the
-            # first place, so a phase check built the same way as the
-            # working Z-basis one -- reconciling across all replicas via
-            # a nested logical capture -- ends up "correcting" against
-            # replicas that carry pure noise in that basis, which is
-            # actively worse than leaving it alone. Confirmed directly: a
-            # prior attempt at exactly that produced a spurious ~54%
-            # Z-basis corruption rate on the very value this file's
-            # gadget is supposed to be protecting.)
-            #
-            # Only handles the case where exactly one side is a simple
-            # (single-replica) qubit -- the general case (both sides
-            # multi-replica, not fully sim-matched) still falls back to
-            # the ordinary 3-CNOT decomposition in swap() itself, whose
-            # error character isn't captured by this specific derivation;
-            # that case keeps the previous symmetric depolarizing
-            # treatment below as a fallback.
-            len_a = len(self.qubits[a])
-            len_b = len(self.qubits[b])
-            is_a_simple = len_a == 1
-            is_b_simple = len_b == 1
-            sims_a = [qb[0] for qb in self.qubits[a]]
-            sims_b = [qb[0] for qb in self.qubits[b]]
-            has_match = any(s in sims_b for s in sims_a)
-
-            if (is_a_simple != is_b_simple) and has_match:
-                p_net_swap = 2 * p * (1 - p)
-                if self.is_error_detection:
-                    p_net_swap *= d
-                p_net_swap *= p_net_swap
-                if is_a_simple:
-                    # a is bulk, b is boundary -> error lands on b
-                    noise_model.add_quantum_error(
-                        pauli_error([("ZI", p_net_swap), ("II", 1 - p_net_swap)]), "swap", [a, b]
-                    )
-                else:
-                    # b is bulk, a is boundary -> error lands on a
-                    noise_model.add_quantum_error(
-                        pauli_error([("IZ", p_net_swap), ("II", 1 - p_net_swap)]), "swap", [a, b]
-                    )
-            else:
-                p2 = p**2
-                noise_model.add_quantum_error(depolarizing_error(1 - p2, 2), "swap", [a, b])
-
-            # iswap: literal composition of swap's channel with an
-            # additional cz-shadow Z-error, both landing on the same
-            # (boundary-side) qubit -- per the underlying implementation,
-            # swap(lq1,lq2); cz(lq1,lq2); s(lq1); s(lq2). cz's
-            # target-selection is structurally determined by replica
-            # count/location (_unpack()), unchanged by the preceding
-            # swap's VALUES, so its shadow error lands on the same
-            # boundary-side qubit as swap's. The trailing s() gates are
-            # treated as noise-free (per explicit correction -- my own
-            # attempt to hand-derive an S-conjugation adjustment produced
-            # a prediction the empirical data didn't match, so it's
-            # dropped here in favor of this simpler, directly-composed
-            # model). Only covers the case where exactly one side is
-            # simple; the general (both-boundary) fallback keeps the
-            # previous formula.
-            #
-            # p_net_swap is Z-type (see above), and p_cz is ALSO Z-type
-            # (CZ's shadow error is Z-type-dominant: _cz_shadow applies
-            # its decision directly, with no H-conjugation the way CX/CY
-            # get, so its own error stays in the type it's built from).
-            # Two independent Z-type errors compose by XOR, the same
-            # principle p_net_swap's own derivation already uses (Z*Z=I,
-            # so both-occurring cancels): this collapses from a mixed
-            # 4-term (I,X,Z,Y) channel down to a plain 2-term (I,Z) one.
-            if (is_a_simple != is_b_simple) and has_match:
-                p_cz = 1 - sp * p  # same per-call formula as standalone cz
-                if self.is_error_detection and len(self.qubits[a]) > 1:
-                    p_cz *= d
-                p_net_iswap = p_net_swap * (1 - p_cz) + p_cz * (1 - p_net_swap)
-                if is_a_simple:
-                    terms = [("II", 1 - p_net_iswap), ("ZI", p_net_iswap)]
-                else:
-                    terms = [("II", 1 - p_net_iswap), ("IZ", p_net_iswap)]
-                noise_model.add_quantum_error(pauli_error(terms), "iswap", [a, b])
-            else:
-                p2 = p**2
-                noise_model.add_quantum_error(
-                    depolarizing_error(1 - sp * p * p2, 2), "iswap", [a, b]
-                )
+        for a, b in self.get_logical_coupling_map():
+            s = self._sdrp_error(a, b)
+            for gate in ("cx", "cy", "cz", "swap", "iswap"):
+                channel = {lab: strength * p for lab, p in self._coupler_channel(a, b, gate).items()}
+                err = None
+                if channel:
+                    p_id = max(0.0, 1.0 - sum(channel.values()))
+                    # Qiskit labels are little-endian over qubits=[a, b]: the
+                    # rightmost character acts on a.
+                    terms = [(lab[1] + lab[0], p) for lab, p in channel.items()] + [("II", p_id)]
+                    err = pauli_error(terms)
+                if s > 0:
+                    dep = depolarizing_error(s, 2)
+                    err = dep if err is None else err.compose(dep)
+                if err is not None:
+                    noise_model.add_quantum_error(err, gate, [a, b])
 
         return noise_model
