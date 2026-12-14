@@ -1089,6 +1089,7 @@ class QrackSystem:
             POINTER(c_ulonglong),
             c_ulonglong,
             POINTER(c_ulonglong),
+            POINTER(c_ulonglong),
         ]
 
         self.qrack_lib.MCDIV.restype = None
@@ -1099,6 +1100,7 @@ class QrackSystem:
             c_ulonglong,
             POINTER(c_ulonglong),
             c_ulonglong,
+            POINTER(c_ulonglong),
             POINTER(c_ulonglong),
         ]
 
@@ -1142,7 +1144,7 @@ class QrackSystem:
         ]
 
         self.qrack_lib.LDA.restype = None
-        self.qrack_lib.LDA.argType = [
+        self.qrack_lib.LDA.argtypes = [
             c_ulonglong,
             c_ulonglong,
             POINTER(c_ulonglong),
@@ -1152,7 +1154,7 @@ class QrackSystem:
         ]
 
         self.qrack_lib.ADC.restype = None
-        self.qrack_lib.ADC.argType = [
+        self.qrack_lib.ADC.argtypes = [
             c_ulonglong,
             c_ulonglong,
             c_ulonglong,
@@ -1163,7 +1165,7 @@ class QrackSystem:
         ]
 
         self.qrack_lib.SBC.restype = None
-        self.qrack_lib.SBC.argType = [
+        self.qrack_lib.SBC.argtypes = [
             c_ulonglong,
             c_ulonglong,
             c_ulonglong,
@@ -1174,7 +1176,7 @@ class QrackSystem:
         ]
 
         self.qrack_lib.Hash.restype = None
-        self.qrack_lib.Hash.argType = [
+        self.qrack_lib.Hash.argtypes = [
             c_ulonglong,
             c_ulonglong,
             POINTER(c_ulonglong),
