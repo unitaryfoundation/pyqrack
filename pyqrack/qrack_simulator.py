@@ -165,8 +165,10 @@ class QrackSimulator:
 
     @staticmethod
     def _to_ubyte(nv, v):
+        # c bytes per entry (from the value width); one entry per table element (2 ** len(index register),
+        # not 2 ** nv: sizing by nv overflowed whenever the value register was narrower than the index register)
         c = math.floor((nv - 1) / 8) + 1
-        b = (ctypes.c_ubyte * (c * (1 << nv)))()
+        b = (ctypes.c_ubyte * (c * len(v)))()
         n = 0
         for u in v:
             for _ in range(c):
@@ -1604,6 +1606,7 @@ class QrackSimulator:
             QrackSimulator._ulonglong_byref(c),
             len(q),
             QrackSimulator._ulonglong_byref(q),
+            QrackSimulator._ulonglong_byref(o),
         )
         self._throw_if_error()
 
@@ -1642,6 +1645,7 @@ class QrackSimulator:
             QrackSimulator._ulonglong_byref(c),
             len(q),
             QrackSimulator._ulonglong_byref(q),
+            QrackSimulator._ulonglong_byref(o),
         )
         self._throw_if_error()
 
