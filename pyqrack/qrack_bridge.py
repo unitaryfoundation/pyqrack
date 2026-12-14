@@ -20,6 +20,7 @@
 # Use of this source code is governed by an MIT-style license that can be
 # found in the LICENSE file or at https://opensource.org/licenses/MIT.
 
+import cmath
 import contextlib
 import ctypes
 import math
@@ -28,6 +29,7 @@ import os
 import numpy as np
 
 from .qrack_system import Qrack
+from .qrack_gate_alu import QrackGateAlu
 
 _IS_QISKIT_AVAILABLE = True
 try:
@@ -59,8 +61,14 @@ def _ulonglong_byref(a):
     return (ctypes.c_ulonglong * len(a))(*a)
 
 
-class QrackBridge:
+class QrackBridge(QrackGateAlu):
     """Bridged patching on native Qrack patches (see module docstring).
+
+    Has QrackSimulator's ALU API (add, mul, muln, pown, lda, ...), by gate decomposition (see
+    pyqrack.qrack_gate_alu): multiply-controlled gates whose qubits share a patch run natively in that patch, and
+    the rest are lowered to Toffolis and CNOTs. Set alu_deferred = True to run each ALU call as one deferred()
+    block (truncating once, at its end); it is off by default, because QBridge's deferred path currently loses
+    fidelity on long blocks and can crash in out_ket() after a mid-circuit measurement.
 
     For expected XEB across different 2D nearest-neighbor experiments, see the data set, regression model,
     and calculator at https://tinyurl.com/qrackacexeb.
@@ -269,6 +277,48 @@ class QrackBridge:
     def fsim(self, th, ph, a, b):
         Qrack.qrack_lib.qbridge_fsim(self.bid, th, ph, a, b)
         self._throw_if_error()
+
+    # --- ALU host hooks (see pyqrack.qrack_gate_alu) ---------------------------
+
+    # Run each ALU call as one deferred() block? (See the class docstring for why this is off by default.)
+    alu_deferred = False
+
+    def _alu_context(self):
+        return self.deferred() if self.alu_deferred else contextlib.nullcontext()
+
+    def _alu_patch_of(self, q):
+        return self.side[q][0]
+
+    def _alu_phase(self, theta, q):
+        self.mtrx([1, 0, 0, cmath.exp(1j * theta)], q)
+
+    def _alu_mcx_native(self, c, t):
+        # QBridge runs multiply-controlled gates natively when every qubit shares a patch.
+        p = self.side[t][0]
+        if len(c) > 1 and all(self.side[x][0] == p for x in c):
+            self.mcx(c, t)
+            return True
+        return False
+
+    def _alu_ccx(self, c1, c2, t):
+        if self._alu_mcx_native([c1, c2], t):
+            return
+        # Exact Toffoli from CNOTs, H and T
+        self.h(t)
+        self.cx(c2, t)
+        self.adjt(t)
+        self.cx(c1, t)
+        self.t(t)
+        self.cx(c2, t)
+        self.adjt(t)
+        self.cx(c1, t)
+        self.t(t)
+        self.h(t)
+        self.t(c2)
+        self.cx(c1, c2)
+        self.t(c1)
+        self.adjt(c2)
+        self.cx(c1, c2)
 
     # --- truncation control --------------------------------------------------
 
