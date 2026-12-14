@@ -10,6 +10,7 @@ import random
 
 from .qrack_system import Qrack
 from .qrack_simulator import QrackSimulator
+from .qrack_gate_alu import QrackGateAlu
 from .pauli import Pauli
 
 
@@ -230,7 +231,7 @@ def _cpauli_lhv(prob, targ, axis, anti, theta=math.pi):
     elif axis == Pauli.PauliZ:
         targ.rz(effective_theta)
 
-class QrackAceBackend:
+class QrackAceBackend(QrackGateAlu):
     """A back end for elided quantum error correction
 
     This back end uses elided repetition code on a nearest-neighbor topology (but fully-connected
@@ -254,6 +255,11 @@ class QrackAceBackend:
 
     For expected XEB across different 2D nearest-neighbor experiments, see the data set, regression model,
     and calculator at https://tinyurl.com/qrackacexeb.
+
+    QrackSimulator's ALU API (add, mul, muln, pown, lda, ...) is available too. A call whose qubits are all
+    single-replica (bulk) qubits of one QrackSimulator patch runs natively there, through Qrack's C++ ALU;
+    otherwise it is decomposed into this back end's gates (see pyqrack.qrack_gate_alu), and so carries the
+    usual approximations of any cross-patch coupling.
 
     Attributes:
         sim(QrackSimulator): Array of simulators corresponding to "patches" between boundary rows.
@@ -2471,6 +2477,55 @@ class QrackAceBackend:
         self.adjs(t)
         self.ccx(c1, c2, t)
         self.s(t)
+
+    # --- ALU host hooks (see pyqrack.qrack_gate_alu) ---------------------------
+
+    def _alu_local(self, lqs):
+        """(patch simulator id, {logical: physical}) if every logical qubit in lqs is a single-replica qubit of
+        the same patch, else None."""
+        sid = None
+        qmap = {}
+        for lq in lqs:
+            hq = self._unpack(lq)
+            if len(hq) != 1:
+                return None
+            if sid is None:
+                sid = hq[0][0]
+            elif hq[0][0] != sid:
+                return None
+            qmap[lq] = hq[0][1]
+        return (sid, qmap) if sid is not None else None
+
+    def _alu_native(self, method, qubits, args):
+        loc = self._alu_local(qubits)
+        if loc is None:
+            return False
+        sid, qmap = loc
+        fn = getattr(self.sim[sid], method, None)
+        if fn is None:
+            # (e.g. QrackMPSPatch has no ALU)
+            return False
+        fn(*self._alu_remap(method, args, lambda lq: qmap[lq]))
+        return True
+
+    def _alu_mcx_native(self, c, t):
+        if len(c) < 2:
+            return False
+        loc = self._alu_local(list(c) + [t])
+        if loc is None:
+            return False
+        sid, qmap = loc
+        if (len(c) > 2) and not hasattr(self.sim[sid], "add"):
+            # (QrackMPSPatch takes at most 2 controls)
+            return False
+        self.sim[sid].mcx([qmap[x] for x in c], qmap[t])
+        return True
+
+    def _alu_patch_of(self, q):
+        return self._unpack(q)[0][0]
+
+    def _alu_phase(self, theta, q):
+        self.u(q, 0.0, 0.0, theta)
 
     def prob(self, lq):
         hq = self._unpack(lq)
