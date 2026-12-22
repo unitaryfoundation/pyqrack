@@ -387,6 +387,47 @@ class QrackAceBackend(QrackGateAlu):
             # row of the grid.
             if self.is_torus and (long_range_rows < self._col_length):
                 self._is_row_long_range[-1] = False
+        # Patch assignment by coordinates. A boundary row (column) is the
+        # LAST row (column) of its patch and is replicated into the next
+        # patch along that axis. So a qubit's patch row is the number of
+        # boundary rows strictly before its row, and likewise for columns;
+        # its home simulator is (patch row) * col_patch_count + (patch
+        # column).
+        #
+        # This replaces a single running counter that advanced at each
+        # column boundary and never reset at the end of a grid row. With it,
+        # patch membership did not follow the grid: with one column-patch
+        # every row landed in simulator 0 (e.g. the "vertical 2-patch
+        # straddle", 3x3 with long_range_rows=1, held all 9 qubits in
+        # simulator 0); with two column-patches, consecutive grid rows
+        # alternated between simulator pairs (0/1, 2/3) instead of forming
+        # row-blocks; without the torus, rows were scrambled (0 0 1 / 1 1 0).
+        # A row-boundary qubit was also replicated into the next simulator
+        # by index (the COLUMN neighbor) rather than the patch below it.
+        #
+        # Without the torus, a boundary at the very last row (column) has no
+        # patch after it to join (the old counter wrapped it to the first
+        # patch anyway, i.e. an unrequested torus edge): it is bulk.
+        if not self.is_torus:
+            if self._is_col_long_range and (not self._is_col_long_range[-1]):
+                self._is_col_long_range[-1] = True
+            if self._is_row_long_range and (not self._is_row_long_range[-1]):
+                self._is_row_long_range[-1] = True
+
+        def patch_index(long_range):
+            idx, n = [], 0
+            for lr in long_range:
+                idx.append(n)
+                if not lr:
+                    n += 1
+            # With the torus, the last entry is a boundary that closes the
+            # final patch (wrapping to patch 0); otherwise the final patch
+            # has no closing boundary.
+            count = n if (long_range and not long_range[-1]) else n + 1
+            return idx, max(1, count)
+
+        col_patch, col_patch_count = patch_index(self._is_col_long_range)
+        row_patch, row_patch_count = patch_index(self._is_row_long_range)
         sim_count = col_patch_count * row_patch_count
 
         # The shared boundary "crossbar" QrackSimulator, self.use_crossbars
@@ -412,17 +453,28 @@ class QrackAceBackend(QrackGateAlu):
         self.qubits = []
         self.lhv = {}
         sim_counts = [0] * sim_count
-        sim_id = 0
+
+        def alloc(sid):
+            sim_counts[sid] += 1
+            return (sid, sim_counts[sid] - 1)
+
         tot_qubits = 0
-        for r in self._is_row_long_range:
-            for c in self._is_col_long_range:
-                qubit = [(sim_id, sim_counts[sim_id])]
-                sim_counts[sim_id] += 1
+        for ri, r in enumerate(self._is_row_long_range):
+            for ci, c in enumerate(self._is_col_long_range):
+                rp, cp = row_patch[ri], col_patch[ci]
+                rp_next = (rp + 1) % row_patch_count
+                cp_next = (cp + 1) % col_patch_count
+                home = rp * col_patch_count + cp
+                col_nbr = rp * col_patch_count + cp_next
+                row_nbr = rp_next * col_patch_count + cp
+                diag = rp_next * col_patch_count + cp_next
+
+                # Replica order is unchanged: [home, first neighbor,
+                # (crossbar), and for a corner: row neighbor, diagonal].
+                qubit = [alloc(home)]
 
                 if (not c) or (not r):
-                    t_sim_id = (sim_id + 1) % sim_count
-                    qubit.append((t_sim_id, sim_counts[t_sim_id]))
-                    sim_counts[t_sim_id] += 1
+                    qubit.append(alloc(col_nbr if not c else row_nbr))
 
                     if self.use_crossbars:
                         qubit.append((boundary_sim_id, boundary_count))
@@ -434,16 +486,8 @@ class QrackAceBackend(QrackGateAlu):
                         )
 
                 if (not c) and (not r):
-                    t_sim_id = (sim_id + col_patch_count) % sim_count
-                    qubit.append((t_sim_id, sim_counts[t_sim_id]))
-                    sim_counts[t_sim_id] += 1
-
-                    t_sim_id = (t_sim_id + 1) % sim_count
-                    qubit.append((t_sim_id, sim_counts[t_sim_id]))
-                    sim_counts[t_sim_id] += 1
-
-                if not c:
-                    sim_id = (sim_id + 1) % sim_count
+                    qubit.append(alloc(row_nbr))
+                    qubit.append(alloc(diag))
 
                 self.qubits.append(
                     list(to_clone.qubits[tot_qubits]) if to_clone else qubit
