@@ -879,27 +879,64 @@ class QrackShorSeamBackend(QrackGateAlu):
             return self._engine.force_m(q, result)
         return self._seam_read(k, lambda root: self._engine.force_m(root, result))
 
+    def _m_seam_discard(self, k):
+        """Measure seam k for a copy that will be discarded: no re-encoding afterwards, and (with full seam
+        replicas) the decode is applied directly in each simulator holding a copy of the code. Every decoding gate
+        is a matched real gate in every such simulator, which is what QrackAceBackend does for it too; skipped are
+        only its per-gate bookkeeping (lineage, which _set_seam_authority() overrides anyway, and the code qubits'
+        LHV proxies, which matter to no later operation on a discarded copy). Measured ~3x faster per shot."""
+        e = self._engine
+        root = self._member(k, 0, 0)
+        if not self.is_full_seam_replica:
+            root = self._open(k, 0)
+            return e.m(root)
+        leads = [self._member(k, b, 0) for b in range(3)]
+        for slot in range(len(e.qubits[root])):
+            sim = e.sim[e.qubits[root][slot][0]]
+            idx = lambda lq: e.qubits[lq][slot][1]  # noqa: E731
+            for b in range(3):
+                sim.mcx([idx(leads[b])], idx(self._member(k, b, 2)))
+                sim.mcx([idx(leads[b])], idx(self._member(k, b, 1)))
+            for x in leads:
+                sim.h(idx(x))
+            for o in reversed(leads[1:]):
+                sim.mcx([idx(root)], idx(o))
+        self._set_seam_authority(k, self._seam_auth.get(k))
+        m = self._R_DAG
+        p = self._pending.pop(k, None)
+        if p is not None:
+            m = _mm(p, m)
+        self._engine_mtrx(m, root)
+        return e.m(root)
+
     def m_all(self):
         # Seams first: a seam readout force-collapses its code qubits' replicas in BOTH patches, which is the only
         # channel by which a correlation the seam carries across the patch boundary reaches the readout. Measuring
         # a bulk qubit first would collapse only its own patch's copy. Within each group, random order (as in
         # QrackAceBackend, to amortize error).
+        return self._m_all(discard=False)
+
+    def _m_all(self, discard):
         nb = self.num_patches() * self.bulk_qubits
         seams = list(range(nb, self._n))
         bulk = list(range(nb))
         random.shuffle(seams)
         random.shuffle(bulk)
         result = 0
-        for q in seams + bulk:
-            if self.m(q):
+        for q in seams:
+            if self._m_seam_discard(q - nb) if discard else self.m(q):
+                result |= 1 << q
+        for q in bulk:
+            if self._engine.m(q):
                 result |= 1 << q
         return result
 
     def measure_shots(self, q, s):
-        # Every qubit is measured (m_all), not only those requested: see m_all().
+        # Every qubit is measured (m_all), not only those requested: see m_all(). Each shot measures a clone that is
+        # then discarded (see _m_seam_discard()).
         samples = []
         for _ in range(s):
-            _sample = self.clone().m_all()
+            _sample = self.clone()._m_all(discard=True)
             sample = 0
             for i in range(len(q)):
                 if (_sample >> q[i]) & 1:
