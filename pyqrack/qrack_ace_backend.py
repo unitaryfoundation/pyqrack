@@ -444,6 +444,8 @@ class QrackAceBackend(QrackGateAlu):
 
                 if not c:
                     sim_id = (sim_id + 1) % sim_count
+                if not r:
+                    sim_id = (sim_id + 1) % sim_count
 
                 self.qubits.append(
                     list(to_clone.qubits[tot_qubits]) if to_clone else qubit
