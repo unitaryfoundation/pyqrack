@@ -36,6 +36,7 @@ import random
 import numpy as np
 
 from .pauli import Pauli
+from .qrack_system import Qrack
 from .qrack_simulator import QrackSimulator
 
 _SQ = 1 / math.sqrt(2)
@@ -67,6 +68,8 @@ class QrackAceLiveBackend:
 
     _SLACK = 3
     _TOL = 1e-5
+    _BURN_IN = 10
+    _MAX_EXACT_SEARCH = 4
 
     def __init__(self, qubit_count=1, long_range_columns=4, long_range_rows=4, max_bonds=4,
                  truncation="greedy", row_length=None, to_clone=None, **sim_kwargs):
@@ -256,7 +259,14 @@ class QrackAceLiveBackend:
                     self._truncate(s)
 
     def _bloch(self, s, i):
-        return [self.sim[s].pauli_expectation([i], [p]) for p in _P[1:]]
+        c = self.sim[s].clone()
+        z = 1.0 - 2.0 * c.prob(i)
+        c.h(i)
+        x = 1.0 - 2.0 * c.prob(i)
+        c.h(i)
+        c.adjs(i)
+        c.h(i)
+        return [x, 1.0 - 2.0 * c.prob(i), z]
 
     def _reclaim(self):
         # Free every replica/bond that has a separable end, for 3 expectation values per end. This is the
@@ -314,6 +324,12 @@ class QrackAceLiveBackend:
             group = here[:1]
         m = len(group)
 
+        if groups and (sum(len(d) for d in self.bonds.values()) + len(self.live) > 2 * self._MAX_EXACT_SEARCH):
+            # The full search is exponential in the bonds, so use the estimate below instead.
+            f, w, plus, minus = self._best_local_string(s, max(groups.values(), key=len))
+            group = max(groups.values(), key=len)
+            return self._project(s, group, f, w, plus, minus)
+
         # M[k, k', a, a']: patch s with its group legs open, times everything else with its legs open
         ops, ids = self._network(skip=s)
         labels, t = self._tensor(s, frozenset())
@@ -354,7 +370,61 @@ class QrackAceLiveBackend:
             f = max(plus, minus) / max(plus + minus, 1e-300)
             if (best is None) or (f > best[0] + 1e-9):
                 best = (f, w, plus, minus)
-        f, w, plus, minus = best
+        self._project(s, group, *best)
+
+    def _joint(self, s, i, j):
+        # Expectation values of all pairs of Pauli operators, [a, b], on 2 qubits of patch s
+        e = np.zeros((4, 4))
+        for a in (1, 2, 3):
+            for b in (1, 2, 3):
+                c = self.sim[s].clone()
+                for q, x in ((i, a), (j, b)):
+                    if x == 2:
+                        c.adjs(q)
+                    if x != 3:
+                        c.h(q)
+                p11 = c.prob_perm([i, j], [True, True])
+                pi, pj = c.prob(i), c.prob(j)
+                e[a, 0], e[0, b] = 1.0 - 2.0 * pi, 1.0 - 2.0 * pj
+                e[a, b] = 1.0 - 2.0 * (pi + pj - 2.0 * p11)
+        return e
+
+    def _best_local_string(self, s, group):
+        # Polynomial cost in the bonds: only consider Pauli strings on 1 or 2 bonds, and estimate the
+        # outcome weights from the 2 patches as if independent. (This is exact if the string is deterministic in
+        # either patch, which is the lossless case.)
+        p = next(x for x in self.bonds[group[0]] if x != s)
+        best = None
+        for j1 in range(len(group)):
+            for j2 in range(j1 + 1, len(group)):
+                d1, d2 = self.bonds[group[j1]], self.bonds[group[j2]]
+                here = self._joint(s, d1[s], d2[s])
+                there = self._joint(p, d1[p], d2[p])
+                for a, b in itertools.product(range(4), repeat=2):
+                    if not (a or b):
+                        continue
+                    e1 = here[a, b]
+                    # The other end has the complex conjugate of the string.
+                    e2 = there[a, b] * (-1.0 if ((a == 2) != (b == 2)) else 1.0)
+                    plus, minus = (1.0 + e1) * (1.0 + e2), (1.0 - e1) * (1.0 - e2)
+                    f = max(plus, minus) / max(plus + minus, 1e-300)
+                    if (best is None) or (f > best[0] + 1e-9):
+                        w = [0] * len(group)
+                        w[j1], w[j2] = a, b
+                        best = (f, tuple(w), plus, minus)
+        if best is None:
+            # Only 1 bond in the group
+            v1, v2 = self._bloch(s, self.bonds[group[0]][s]), self._bloch(p, self.bonds[group[0]][p])
+            for a in (1, 2, 3):
+                e1, e2 = v1[a - 1], v2[a - 1] * (-1.0 if a == 2 else 1.0)
+                plus, minus = (1.0 + e1) * (1.0 + e2), (1.0 - e1) * (1.0 - e2)
+                f = max(plus, minus) / max(plus + minus, 1e-300)
+                if (best is None) or (f > best[0] + 1e-9):
+                    best = (f, (a,), plus, minus)
+        return best
+
+    def _project(self, s, group, f, w, plus, minus):
+        # Project the bonds of "group" on the likelier (or a random) value of Pauli string w, to free 1 bond.
         if self.truncation == "born":
             r = random.random() * (plus + minus) >= plus
         else:
@@ -497,14 +567,117 @@ class QrackAceLiveBackend:
     def m(self, q):
         return self.force_m(q, random.random() < self.prob(q))
 
+    def _sample_order(self):
+        # Order the patches so that each has bonds to at most 1 later patch, or return None if that is
+        # impossible (which is if the bonds make a loop of patches), or if a bond joins more than 2 patches.
+        if any(len(d) != 2 for d in self.bonds.values()):
+            return None
+        near = {s: set() for s in range(len(self.sim))}
+        for d in self.bonds.values():
+            a, b = d
+            near[a].add(b)
+            near[b].add(a)
+        order = []
+        while near:
+            s = next((s for s, x in near.items() if len(x) < 2), None)
+            if s is None:
+                return None
+            for x in near.pop(s):
+                near[x].discard(s)
+            order.append(s)
+        return order
+
+    def _sample(self, shots, order):
+        # Sample whole outcomes, at a cost that follows patch width, instead of 4^b in the bonds.
+        #
+        # Sample the first patch as if it were alone. That leaves its bond qubits in some pure state. Post-select the
+        # bond qubits of the next patch on (the conjugate of) that state, which contracts the bonds, then
+        # sample that patch, and so on. The product of post-selection probabilities is the ratio of the true
+        # probability of the outcome to the probability of proposing it, so a Metropolis step on that product
+        # corrects the distribution. (Consecutive shots can repeat, when a proposal is rejected.)
+        burn = self._BURN_IN
+        steps = shots + burn
+        # Flush all buffered gates once, or every clone below repeats that work. (This query needs the full state.)
+        for sim in self.sim:
+            sim.get_unitary_fidelity()
+        home = [[] for _ in self.sim]
+        for q, (s, i) in enumerate(self.loc):
+            home[s].append((q, i))
+        read = [x + [(q, d[s]) for q, d in self.live.items() if s in d] for s, x in enumerate(home)]
+        first = self.sim[order[0]].measure_shots([i for _, i in read[order[0]]], steps)
+        random.shuffle(first)
+
+        out = []
+        cur, w_cur = None, 0.0
+        for step in range(steps):
+            value = {}
+            sims = {}
+            w = 1.0
+            for s in order:
+                idx = [i for _, i in read[s]]
+                if s == order[0]:
+                    sims[s] = self.sim[s]
+                    x = first[step]
+                else:
+                    c = self.sim[s].clone()
+                    for q, i in read[s]:
+                        # Already measured, on another replica
+                        if (q in value) and (w > 0.0):
+                            p = c.prob(i)
+                            p = p if value[q] else (1.0 - p)
+                            w = (w * p) if p > 1e-7 else 0.0
+                            if w > 0.0:
+                                c.force_m(i, value[q])
+                    for o in sims:
+                        if w <= 0.0:
+                            break
+                        ends = [(d[s], d[o]) for d in self.bonds.values() if (s in d) and (o in d)]
+                        if ends:
+                            w *= c.force_m_state(
+                                [e[0] for e in ends], sims[o], [e[1] for e in ends],
+                                [i for _, i in read[o]], [value[q] for q, _ in read[o]], True)
+                    if w <= 0.0:
+                        break
+                    sims[s] = c
+                    x = c.measure_shots(idx, 1)[0]
+                for j, (q, _) in enumerate(read[s]):
+                    value[q] = bool((x >> j) & 1)
+            if (w > 0.0) and ((cur is None) or (random.random() * w_cur < w)):
+                cur, w_cur = value, w
+            if (step >= burn) and (cur is not None):
+                out.append(cur)
+        if len(out) < shots:
+            raise RuntimeError("QrackAceLiveBackend sampling found no possible outcome!")
+        return out
+
     def m_all(self):
-        r = 0
-        for q in range(self.n):
-            if self.m(q):
-                r |= 1 << q
-        return r
+        order = self._sample_order() if Qrack.has_force_m_state else None
+        if order is None:
+            r = 0
+            for q in range(self.n):
+                if self.m(q):
+                    r |= 1 << q
+            return r
+        v = self._sample(1, order)[0]
+        # Every qubit is measured, so no replicas or bonds are left.
+        for s in range(len(self.sim)):
+            self.sim[s].reset_all()
+            self._touch(s)
+        for d in list(self.live.values()) + list(self.bonds.values()):
+            for s, i in d.items():
+                self.spare[s].append(i)
+        self.live, self.bonds = {}, {}
+        for q, (s, i) in enumerate(self.loc):
+            if v[q]:
+                self.sim[s].x(i)
+        return sum(1 << q for q in range(self.n) if v[q])
 
     def measure_shots(self, q, s):
+        if s <= 0:
+            return []
+        order = self._sample_order() if Qrack.has_force_m_state else None
+        if order is not None:
+            return [sum(int(v[x]) << i for i, x in enumerate(q)) for v in self._sample(s, order)]
         out = []
         for _ in range(s):
             c = self.clone()
