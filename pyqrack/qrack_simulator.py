@@ -1118,15 +1118,12 @@ class QrackSimulator:
             conj: use the complex conjugate of the state?
 
         Raises:
-            RuntimeError: QrackSimulator raised an exception, or the loaded
-                Qrack library predates ForceMState.
+            RuntimeError: QrackSimulator raised an exception.
 
         Returns:
             Probability of the outcome. (If this is 0, then the outcome is
             impossible, and the state of this simulator is not meaningful.)
         """
-        if not Qrack.has_force_m_state:
-            raise RuntimeError("force_m_state requires a newer version of the Qrack library.")
         if (len(q) != len(oq)) or (len(cq) != len(c)):
             raise RuntimeError("force_m_state argument lengths do not match.")
         result = Qrack.qrack_lib.ForceMState(
