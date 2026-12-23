@@ -286,6 +286,7 @@ class QrackAceBackend(QrackGateAlu):
         is_boundary_repetition_code=True,
         use_crossbars=True,
         shadow_condition_depth=3,
+        is_transversal_coupler=True,
         to_clone=None,
     ):
         if to_clone:
@@ -299,6 +300,7 @@ class QrackAceBackend(QrackGateAlu):
             is_boundary_repetition_code = to_clone.is_boundary_repetition_code
             use_crossbars = to_clone.use_crossbars
             shadow_condition_depth = to_clone.shadow_condition_depth
+            is_transversal_coupler = to_clone.is_transversal_coupler
         if qubit_count < 0:
             qubit_count = 0
         if long_range_columns < 0:
@@ -331,6 +333,10 @@ class QrackAceBackend(QrackGateAlu):
         self.shadow_condition_depth = max(0, int(shadow_condition_depth))
         self._replica_owner = None
         self.is_boundary_repetition_code = is_boundary_repetition_code
+        # Bulk-to-seam couplers prepare the far-side seam replicas directly
+        # from the control's state (see _relay_control), with no shadow gate.
+        # Needs the per-simulator ancilla that is_error_detection allocates.
+        self.is_transversal_coupler = is_transversal_coupler
 
         if Qrack.fppow < 5:
             self._epsilon = 2**-11
@@ -1896,8 +1902,51 @@ class QrackAceBackend(QrackGateAlu):
             if q in fresh:
                 continue
             a, i, r = self._get_bloch_angles(b)
+            if (
+                self.is_transversal_coupler
+                and (max(r0, r) > self._ps_epsilon)
+                and (abs(self.sim[b[0]].prob(b[1]) - p_auth) <= self._ps_epsilon)
+            ):
+                # One of the copies is partly entangled, so its Bloch vector is
+                # missing phase information that the pair still holds. The
+                # populations already agree, and rotating here only does harm.
+                continue
             if r <= self._rot_epsilon:
                 self._rotate_to_bloch(b, a0 - a, i0 - i)
+
+    def _is_relayable(self, control, targets):
+        # The relay is exact when the control is separable, and when each far
+        # seam replica is still in a Z eigenstate, so there is nothing on it to
+        # overwrite. Relaying outside of these conditions measurably lowers
+        # random circuit fidelity, so such couplings keep the prior behavior.
+        for b in targets:
+            p = self.sim[b[0]].prob(b[1])
+            if min(p, 1.0 - p) > self._ps_epsilon:
+                return False
+
+        return self._get_bloch_angles(control)[2] <= self._ps_epsilon
+
+    def _relay_control(self, angles, anti, targets):
+        # Transversal half of a bulk-to-seam CX. The real gate only reaches the
+        # seam replica in the control's own simulator. In every OTHER simulator
+        # holding a replica, prepare the control's state on the local ancilla,
+        # apply a REAL CX from it, and then project the ancilla onto |+>, which
+        # disentangles it without revealing the control's Z value. The replica
+        # (|0>, say) is left in a|0> + b|1>, as if the state had been prepared
+        # on the seam qubit itself, on all replicas.
+        for sim_id, idx in targets:
+            sim = self.sim[sim_id]
+            anc = self.qubits[self.detect_ancilla_lq[sim_id]][0][1]
+            sim.u(anc, angles[1], angles[0], 0)
+            if anti:
+                sim.x(anc)
+            sim.mcx([anc], idx)
+            sim.h(anc)
+            if sim.prob(anc) < (1.0 - self._ps_epsilon):
+                sim.force_m(anc, False)
+            else:
+                sim.force_m(anc, True)
+                sim.x(anc)
 
     def _apply_coupling(self, pauli, anti, qb1, hq1, qb2, hq2, lq1_lr, lq1=None, lq2=None):
         shadow_targets = []
@@ -1984,6 +2033,25 @@ class QrackAceBackend(QrackGateAlu):
             q2 for q2 in qb2 if any(hq1[q1][0] == hq2[q2][0] for q1 in qb1)
         }
 
+        # Bulk control, seam target: the far replicas get a real, transversal
+        # preparation instead of a shadow gate, if they are free.
+        is_relay = (
+            self.is_transversal_coupler
+            and self.is_error_detection
+            and self.is_boundary_repetition_code
+            and (pauli == Pauli.PauliX)
+            and lq1_lr
+            and (len(hq2) > 1)
+            and (len(real_gated_q2) > 0)
+            and self._is_relayable(hq1[0], [hq2[q2] for q2 in qb2 if q2 not in real_gated_q2])
+        )
+        if is_relay:
+            self._relay_control(
+                self._get_bloch_angles(hq1[0]),
+                anti,
+                [hq2[q2] for q2 in qb2 if q2 not in real_gated_q2],
+            )
+
         for q1 in qb1:
             b1 = hq1[q1]
             gate_fn, shadow_fn = self._get_gate(pauli, anti, b1[0])
@@ -2006,7 +2074,7 @@ class QrackAceBackend(QrackGateAlu):
                 # (harmless, but confusing). Removed rather than kept:
                 # there is no length-2 replica structure anywhere in this
                 # class for it to ever fire on.
-                elif (q2 not in real_gated_q2) and (lq1_lr or (b1[1] == b2[1])):
+                elif (not is_relay) and (q2 not in real_gated_q2) and (lq1_lr or (b1[1] == b2[1])):
                     shadow_fn(b1, b2)
                     shadow_targets.append(b2)
 
