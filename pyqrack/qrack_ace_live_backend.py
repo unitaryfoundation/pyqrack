@@ -36,7 +36,6 @@ import random
 import numpy as np
 
 from .pauli import Pauli
-from .qrack_system import Qrack
 from .qrack_simulator import QrackSimulator
 
 _SQ = 1 / math.sqrt(2)
@@ -68,13 +67,15 @@ class QrackAceLiveBackend:
 
     _SLACK = 3
     _TOL = 1e-5
-    _BURN_IN = 10
+    _BURN_IN = 32
+    _MAX_THIN = 256
+    _MAX_TRIES = 65536
     _MAX_EXACT_SEARCH = 4
 
     def __init__(self, qubit_count=1, long_range_columns=4, long_range_rows=4, max_bonds=4,
                  truncation="greedy", row_length=None, to_clone=None, **sim_kwargs):
         if to_clone is not None:
-            for k in ("n", "row_length", "max_bonds", "truncation", "truncations", "peak_bonds", "_next"):
+            for k in ("n", "row_length", "max_bonds", "truncation", "truncations", "peak_bonds", "acceptance", "_next"):
                 setattr(self, k, getattr(to_clone, k))
             self.sim = [s.clone() for s in to_clone.sim]
             self.loc = list(to_clone.loc)
@@ -98,6 +99,7 @@ class QrackAceLiveBackend:
         self.truncation = truncation
         self.truncations = 0
         self.peak_bonds = 0
+        self.acceptance = 1.0  # of proposals, in the last measure_shots() or m_all()
         self._next = 0
 
         def patch(i, length, bulk):
@@ -255,8 +257,65 @@ class QrackAceLiveBackend:
             u = self._used(s)
             self.peak_bonds = max(self.peak_bonds, u)
             while self._used(s) > self.max_bonds:
-                if not self._reclaim():
+                if not (self._merge() or self._reclaim()):
                     self._truncate(s)
+
+    def _legs(self):
+        # Every pair of qubits that is projected onto agreement, by the 2 patches it joins, as
+        # (patch -> index, logical qubit or None, bond or None)
+        legs = {}
+        for q, d in self.live.items():
+            h, i = self.loc[q]
+            for p, j in d.items():
+                legs.setdefault((min(h, p), max(h, p)), []).append(({h: i, p: j}, q, None))
+        for b, d in self.bonds.items():
+            if len(d) == 2:
+                legs.setdefault((min(d), max(d)), []).append((d, None, b))
+        return legs
+
+    def _merge(self):
+        # Free every replica/bond that is redundant with another one between the same 2 patches. If the parity of 2
+        # qubits is deterministic in either patch, then projecting the other patch onto the same parity is lossless,
+        # because agreement with the first patch already requires it. After that, one of the 2 replicas/bonds
+        # carries no information. (For example, a GHZ state needs only 1, no matter how often it crosses the seam.)
+        done = False
+        for (a, b), legs in self._legs().items():
+            kept = []
+            # Prefer to keep live replicas, since these are free to drop later.
+            for leg in sorted(legs, key=lambda x: x[2] is not None):
+                for other in kept:
+                    c = None
+                    for s in (a, b):
+                        i, j = other[0][s], leg[0][s]
+                        odd = self.sim[s].prob(i) + self.sim[s].prob(j)
+                        odd -= 2.0 * self.sim[s].prob_perm([i, j], [True, True])
+                        if min(odd, 1.0 - odd) <= self._TOL:
+                            c = odd > 0.5
+                            break
+                    if c is None:
+                        continue
+                    _, q, bond = leg
+                    for s in (a, b):
+                        i, j = other[0][s], leg[0][s]
+                        self.sim[s].mcx([i], j)
+                        self.sim[s].force_m(j, c)
+                        if (q is not None) and (self.loc[q][0] == s):
+                            # This is the logical qubit itself, not a replica.
+                            self.sim[s].mcx([i], j)
+                        else:
+                            self._drop(s, j, c)
+                        self._touch(s)
+                    if q is None:
+                        del self.bonds[bond]
+                    else:
+                        del self.live[q][b if self.loc[q][0] == a else a]
+                        if not self.live[q]:
+                            del self.live[q]
+                    done = True
+                    break
+                else:
+                    kept.append(leg)
+        return done
 
     def _bloch(self, s, i):
         c = self.sim[s].clone()
@@ -486,6 +545,17 @@ class QrackAceLiveBackend:
     def adjs(self, q): self.mtrx([1, 0, 0, -1j], q)
     def t(self, q): self.mtrx([1, 0, 0, complex(_SQ, _SQ)], q)
     def adjt(self, q): self.mtrx([1, 0, 0, complex(_SQ, -_SQ)], q)
+    def sx(self, q): self.mtrx([(1 + 1j) / 2, (1 - 1j) / 2, (1 - 1j) / 2, (1 + 1j) / 2], q)
+    def adjsx(self, q): self.mtrx([(1 - 1j) / 2, (1 + 1j) / 2, (1 + 1j) / 2, (1 - 1j) / 2], q)
+
+    def r(self, b, ph, q):
+        c, s = math.cos(ph / 2), math.sin(ph / 2)
+        if b == Pauli.PauliX:
+            self.mtrx([c, -1j * s, -1j * s, c], q)
+        elif b == Pauli.PauliY:
+            self.mtrx([c, -s, s, c], q)
+        elif b == Pauli.PauliZ:
+            self.mtrx([complex(c, -s), 0, 0, complex(c, s)], q)
 
     def mcmtrx(self, c, m, q):
         if len(c) != 1:
@@ -527,6 +597,22 @@ class QrackAceLiveBackend:
             self.live[b] = la
         if lb:
             self.live[a] = lb
+
+    def iswap(self, a, b):
+        self.swap(a, b)
+        self.cz(a, b)
+        self.s(a)
+        self.s(b)
+
+    def adjiswap(self, a, b):
+        self.adjs(b)
+        self.adjs(a)
+        self.cz(a, b)
+        self.swap(a, b)
+
+    def set_sdrp(self, sdrp):
+        for sim in self.sim:
+            sim.set_sdrp(sdrp)
 
     # Readout
 
@@ -594,9 +680,9 @@ class QrackAceLiveBackend:
         # bond qubits of the next patch on (the conjugate of) that state, which contracts the bonds, then
         # sample that patch, and so on. The product of post-selection probabilities is the ratio of the true
         # probability of the outcome to the probability of proposing it, so a Metropolis step on that product
-        # corrects the distribution. (Consecutive shots can repeat, when a proposal is rejected.)
+        # corrects the distribution. When proposals are often rejected, only every so many steps are kept, or else
+        # consecutive shots would repeat.
         burn = self._BURN_IN
-        steps = shots + burn
         # Flush all buffered gates once, or every clone below repeats that work. (This query needs the full state.)
         for sim in self.sim:
             sim.get_unitary_fidelity()
@@ -604,12 +690,15 @@ class QrackAceLiveBackend:
         for q, (s, i) in enumerate(self.loc):
             home[s].append((q, i))
         read = [x + [(q, d[s]) for q, d in self.live.items() if s in d] for s, x in enumerate(home)]
-        first = self.sim[order[0]].measure_shots([i for _, i in read[order[0]]], steps)
-        random.shuffle(first)
+        first = []
 
         out = []
         cur, w_cur = None, 0.0
-        for step in range(steps):
+        step, accepted, since, thin = 0, 0, 0, 1
+        while len(out) < shots:
+            if not first:
+                first = self.sim[order[0]].measure_shots([i for _, i in read[order[0]]], shots - len(out) + burn)
+                random.shuffle(first)
             value = {}
             sims = {}
             w = 1.0
@@ -617,7 +706,7 @@ class QrackAceLiveBackend:
                 idx = [i for _, i in read[s]]
                 if s == order[0]:
                     sims[s] = self.sim[s]
-                    x = first[step]
+                    x = first.pop()
                 else:
                     c = self.sim[s].clone()
                     for q, i in read[s]:
@@ -644,14 +733,27 @@ class QrackAceLiveBackend:
                     value[q] = bool((x >> j) & 1)
             if (w > 0.0) and ((cur is None) or (random.random() * w_cur < w)):
                 cur, w_cur = value, w
-            if (step >= burn) and (cur is not None):
+                accepted += 1
+            step += 1
+            since += 1
+            if cur is None:
+                if step >= self._MAX_TRIES:
+                    raise RuntimeError("QrackAceLiveBackend sampling found no possible outcome!")
+                continue
+            if step < burn:
+                continue
+            # Chance that nothing was accepted since the last shot, at the average rate so far: at most 1/4
+            rate = min(accepted / step, 1.0 - 1e-9)
+            thin = min(self._MAX_THIN, math.ceil(math.log(0.25) / math.log(1.0 - rate)))
+            if since >= thin:
                 out.append(cur)
-        if len(out) < shots:
-            raise RuntimeError("QrackAceLiveBackend sampling found no possible outcome!")
+                since = 0
+        self.acceptance = accepted / step
         return out
 
     def m_all(self):
-        order = self._sample_order() if Qrack.has_force_m_state else None
+        self._merge()
+        order = self._sample_order()
         if order is None:
             r = 0
             for q in range(self.n):
@@ -675,7 +777,8 @@ class QrackAceLiveBackend:
     def measure_shots(self, q, s):
         if s <= 0:
             return []
-        order = self._sample_order() if Qrack.has_force_m_state else None
+        self._merge()
+        order = self._sample_order()
         if order is not None:
             return [sum(int(v[x]) << i for i, x in enumerate(q)) for v in self._sample(s, order)]
         out = []
