@@ -1096,6 +1096,53 @@ class QrackSimulator:
         self._throw_if_error()
         return result
 
+    def force_m_state(self, q, other, oq, cq=[], c=[], conj=False):
+        """Post-select a register on the state of a register in another simulator
+
+        Project the qubits "q" of this simulator onto the (pure) state that
+        the qubits "oq" of "other" have, given that the qubits "cq" of
+        "other" have the values "c", (and that any remaining qubits of
+        "other" are |0>). Afterward, "q" are |0>, separable from the rest of
+        this simulator, and "other" is unchanged.
+
+        With conj=True, the complex conjugate of the state is used, which
+        contracts the two registers: that is, it post-selects "q" and "oq"
+        jointly on agreement, summed coherently over their common value.
+
+        Args:
+            q: list of qubit ids in this simulator
+            other: the other QrackSimulator
+            oq: list of qubit ids in "other", corresponding to "q"
+            cq: list of qubit ids in "other", with fixed values
+            c: list of the bool values of "cq"
+            conj: use the complex conjugate of the state?
+
+        Raises:
+            RuntimeError: QrackSimulator raised an exception, or the loaded
+                Qrack library predates ForceMState.
+
+        Returns:
+            Probability of the outcome. (If this is 0, then the outcome is
+            impossible, and the state of this simulator is not meaningful.)
+        """
+        if not Qrack.has_force_m_state:
+            raise RuntimeError("force_m_state requires a newer version of the Qrack library.")
+        if (len(q) != len(oq)) or (len(cq) != len(c)):
+            raise RuntimeError("force_m_state argument lengths do not match.")
+        result = Qrack.qrack_lib.ForceMState(
+            self.sid,
+            len(q),
+            QrackSimulator._ulonglong_byref(q),
+            other.sid,
+            QrackSimulator._ulonglong_byref(oq),
+            len(cq),
+            QrackSimulator._ulonglong_byref(cq),
+            QrackSimulator._bool_byref(c),
+            conj,
+        )
+        self._throw_if_error()
+        return result
+
     def force_m(self, q, r):
         """Force-Measurement gate
 
