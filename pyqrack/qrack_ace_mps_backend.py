@@ -341,6 +341,13 @@ class QrackMPSPatch:
                 result |= 1 << q
         return result
 
+    def measure_shots(self, q, s):
+        samples = []
+        for _ in range(s):
+            sample = self.clone().m_all()
+            samples.append(sum(((sample >> j) & 1) << i for i, j in enumerate(q)))
+        return samples
+
     # --- dense readout (testing only; 2^n) ----------------------------------
 
     def out_ket(self):
