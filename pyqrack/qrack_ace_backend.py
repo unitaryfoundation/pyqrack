@@ -2731,32 +2731,119 @@ class QrackAceBackend(QrackGateAlu):
 
         return result
 
+    def _seam_and_bulk(self):
+        # Seam (multi-replica) logical qubits, and bulk qubits per simulator, as (logical qubit, index in simulator)
+        seam = []
+        bulk = {}
+        for lq in range(self.num_qubits()):
+            hq = self._unpack(lq)
+            if len(hq) < 2:
+                bulk.setdefault(hq[0][0], []).append((lq, hq[0][1]))
+            else:
+                seam.append(lq)
+
+        return seam, bulk
+
     def m_all(self):
-        # Randomize the order of measurement to amortize error.
+        # Seam qubits are all that connects patches, so measure these first. (Then, no replica has seen any bulk
+        # outcome that the others haven't, when prob() averages them.) After that, patches are independent, and each
+        # can measure its bulk in one call. Randomize the order on the seam, to amortize error.
+        seam, bulk = self._seam_and_bulk()
+        random.shuffle(seam)
         result = 0
-        rows = list(range(self._col_length))
-        random.shuffle(rows)
-        for lq_row in rows:
-            row_offset = lq_row * self._row_length
-            cols = list(range(self._row_length))
-            random.shuffle(cols)
-            for lq_col in cols:
-                lq = row_offset + lq_col
-                if self.m(lq):
+        for lq in seam:
+            if self.m(lq):
+                result |= 1 << lq
+
+        for sid, qubits in bulk.items():
+            sample = self.sim[sid].m_all()
+            for lq, i in qubits:
+                if (sample >> i) & 1:
                     result |= 1 << lq
 
         return result
 
-    def measure_shots(self, q, s):
+    def measure_shots(self, q, s, n_trees=16):
+        """Multi-shot measurement operator
+
+        Measures the qubits in "q", without changing the state of this simulator.
+
+        Like m_all(), this measures the seams between patches first. Shots with the same outcomes so far share
+        that work: at each seam qubit, split the count of shots between outcomes, according to prob().
+        Then, each patch samples its bulk for all shots with the same seam outcome at once.
+
+        Args:
+            q: list of qubits to measure
+            s: number of shots
+            n_trees: The shots are split evenly between this many independent repetitions, each with its own random
+                order of seam qubits. (Shots in the same repetition can share random tie-breaks from correct().
+                Set n_trees >= s for shots that share nothing, or n_trees=1 for the greatest speed.)
+
+        Returns:
+            list of measurement results.
+        """
+        if s <= 0:
+            return []
+
+        seam, bulk = self._seam_and_bulk()
+        # Bits of the result, per logical qubit
+        bits = {}
+        for i, lq in enumerate(q):
+            bits[lq] = bits.get(lq, 0) | (1 << i)
+        reads = []
+        for sid, qubits in bulk.items():
+            read = [(bits[lq], i) for lq, i in qubits if lq in bits]
+            if read:
+                reads.append((sid, read))
+
+        # Flush any buffered gates once, or else every clone repeats that work. (This query needs the full state.)
+        for sim in self.sim:
+            if hasattr(sim, "get_unitary_fidelity"):
+                sim.get_unitary_fidelity()
+
         samples = []
-        for _ in range(s):
-            clone = self.clone()
-            _sample = clone.m_all()
-            sample = 0
-            for i in range(len(q)):
-                if (_sample >> q[i]) & 1:
-                    sample |= 1 << i
-            samples.append(sample)
+        n_trees = max(1, min(s, n_trees)) if seam else 1
+        for tree in range(n_trees):
+            random.shuffle(seam)
+            # Pending branches: (state, seam qubits already measured, result bits so far, count of shots). Each measured
+            # qubit halves the state of its patches. So, the first few seam qubits are nearly all of the work, which is
+            # why it pays to share them, and pending branches take little memory.
+            branches = [(self.clone(), 0, 0, s // n_trees + (1 if tree < (s % n_trees) else 0))]
+            while branches:
+                state, depth, base, count = branches.pop()
+                for k in range(depth, len(seam)):
+                    lq = seam[k]
+                    if count == 1:
+                        if state.m(lq):
+                            base |= bits.get(lq, 0)
+                        continue
+                    p = state.prob(lq)
+                    if (p + self._epsilon) >= 1:
+                        ones = count
+                    else:
+                        ones = sum(random.random() < p for _ in range(count))
+                    if 0 < ones < count:
+                        other = state.clone()
+                        other.force_m(lq, True)
+                        branches.append((other, k + 1, base | bits.get(lq, 0), ones))
+                        count -= ones
+                        ones = 0
+                    if ones:
+                        base |= bits.get(lq, 0)
+                    state.force_m(lq, ones > 0)
+
+                shots = [base] * count
+                for sid, read in reads:
+                    patch = state.sim[sid].measure_shots([i for _, i in read], count)
+                    # Patches are independent, now, but each might return its shots in sorted order.
+                    random.shuffle(patch)
+                    for i, sample in enumerate(patch):
+                        for j, (bit, _) in enumerate(read):
+                            if (sample >> j) & 1:
+                                shots[i] |= bit
+                samples += shots
+
+        random.shuffle(samples)
 
         return samples
 

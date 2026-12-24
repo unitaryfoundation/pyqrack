@@ -1224,8 +1224,8 @@ class QrackSimulator:
             for i in range(s):
                 t = 0
                 for j in range(w):
-                    t <<= 64
-                    t |= m[i * w + j]
+                    # Words are from low to high.
+                    t |= m[i * w + j] << (64 * j)
                 o.append(t)
         else:
             o = [m[i] for i in range(s)]
@@ -2344,8 +2344,8 @@ class QrackSimulator:
         self._throw_if_error()
         r = 0
         for w in range(num_words):
-            r <<= 64
-            r |= _r[w]
+            # Words are from low to high.
+            r |= _r[w] << (64 * w)
         return r
 
     def highest_n_prob_perm(self, n):
@@ -2368,8 +2368,7 @@ class QrackSimulator:
         for i in range(n):
             r[i] = 0
             for w in range(num_words):
-                r[i] <<= 64
-                r[i] |= _r[(i * num_words) + w]
+                r[i] |= _r[(i * num_words) + w] << (64 * w)
         return r
 
     def prob_all(self, q):
