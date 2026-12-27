@@ -1459,6 +1459,35 @@ class QrackSystem:
         for fn in ("qbridge_swap", "qbridge_iswap", "qbridge_adjiswap"):
             getattr(self.qrack_lib, fn).restype = None
             getattr(self.qrack_lib, fn).argtypes = [c_ulonglong, c_ulonglong, c_ulonglong]
+        # Multi-qubit gates and ALU (guarded: older Qrack libraries, or builds with ENABLE_ALU=OFF, lack them)
+        _ul, _pul, _pd, _pub = c_ulonglong, POINTER(c_ulonglong), POINTER(c_double), POINTER(c_ubyte)
+        for fn, args in {
+            "qbridge_ucmtrx": [_ul, _pul, _pd, _ul, _ul],
+            "qbridge_multiplex1_mtrx": [_ul, _pul, _ul, _pd],
+            "qbridge_cswap": [_ul, _pul, _ul, _ul],
+            "qbridge_acswap": [_ul, _pul, _ul, _ul],
+            "qbridge_phase_parity": [c_double, _ul, _pul],
+            "qbridge_qft": [_ul, _pul],
+            "qbridge_iqft": [_ul, _pul],
+            "qbridge_add": [_ul, _pul, _ul, _pul],
+            "qbridge_sub": [_ul, _pul, _ul, _pul],
+            "qbridge_adds": [_ul, _pul, _ul, _ul, _pul],
+            "qbridge_subs": [_ul, _pul, _ul, _ul, _pul],
+            "qbridge_mcadd": [_ul, _pul, _ul, _pul, _ul, _pul],
+            "qbridge_mcsub": [_ul, _pul, _ul, _pul, _ul, _pul],
+            "qbridge_mcmul": [_ul, _pul, _ul, _pul, _ul, _pul, _pul],
+            "qbridge_mcdiv": [_ul, _pul, _ul, _pul, _ul, _pul, _pul],
+            "qbridge_mcmuln": [_ul, _pul, _ul, _pul, _pul, _ul, _pul, _pul],
+            "qbridge_mcdivn": [_ul, _pul, _ul, _pul, _pul, _ul, _pul, _pul],
+            "qbridge_mcpown": [_ul, _pul, _ul, _pul, _pul, _ul, _pul, _pul],
+            "qbridge_lda": [_ul, _pul, _ul, _pul, _pub],
+            "qbridge_adc": [_ul, _ul, _pul, _ul, _pul, _pub],
+            "qbridge_sbc": [_ul, _ul, _pul, _ul, _pul, _pub],
+            "qbridge_hash": [_ul, _pul, _pub],
+        }.items():
+            if hasattr(self.qrack_lib, fn):
+                getattr(self.qrack_lib, fn).restype = None
+                getattr(self.qrack_lib, fn).argtypes = [_ul] + args
         self.qrack_lib.qbridge_fsim.restype = None
         self.qrack_lib.qbridge_fsim.argtypes = [c_ulonglong, c_double, c_double, c_ulonglong, c_ulonglong]
         for fn in ("qbridge_begin_deferred", "qbridge_end_deferred", "qbridge_flush"):

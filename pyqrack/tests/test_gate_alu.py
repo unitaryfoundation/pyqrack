@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from pyqrack import QrackAceBackend, QrackBridge, QrackSimulator
+from pyqrack.qrack_bridge import _HAS_NATIVE_ALU
 from pyqrack.qrack_gate_alu import QrackGateAlu
 
 
@@ -290,3 +291,82 @@ def test_bridge_cross_patch():
         _bridge_case("mcadd", (a, [3, 6], q3), every, seed)
         _bridge_case("mcpown", (a + 1, [3], 7, q3, o3), [0, 1, 3, 4, 6, 7], seed)
     _bridge_case("hash", ([2, 3, 6], [3, 6, 0, 7, 1, 5, 2, 4]), every, 9)
+
+
+# --- QrackBridge: native multi-qubit gates and ALU ----------------------------------------------------------------
+
+_native = pytest.mark.skipif(not _HAS_NATIVE_ALU, reason="the Qrack library predates QBridge's ALU")
+
+
+def _entangled_bridge(rng, free, n=12, **kwargs):
+    b = QrackBridge(n, max_bonds=n // 2, seed=5, **kwargs)
+    for _ in range(2):
+        for q in free:
+            b.u(q, *rng.uniform(0, 2 * math.pi, 3))
+        for i in range(len(free) - 1):
+            b.cx(free[i], free[i + 1])
+    return b
+
+
+@_native
+@pytest.mark.parametrize("name,args,zero", [
+    ("add", (5, [11, 6, 8]), []),
+    ("sub", (6, [9, 7, 8, 10]), []),
+    ("adds", (3, 10, [6, 7, 8]), []),
+    ("mcadd", (3, [11, 6], [8, 7, 10]), []),
+    ("mul", (3, [6, 7], [8, 9]), [8, 9]),
+    ("mcmul", (3, [10], [7, 6], [11, 9]), [11, 9]),
+    ("muln", (3, 4, [6, 8], [7, 9]), [7, 9]),
+    ("mcmuln", (2, [10], 3, [6, 8], [7, 9]), [7, 9]),
+    ("pown", (2, 5, [6, 7, 8], [9, 10, 11]), [9, 10, 11]),
+    ("lda", ([7, 6], [8, 10, 9], [3, 0, 7, 5]), [8, 10, 9]),
+    ("adc", (11, [7, 6], [8, 10, 9], [3, 0, 7, 5]), [11]),
+    ("sbc", (11, [7, 6], [8, 10, 9], [3, 0, 7, 5]), [11]),
+    ("hash", ([10, 6, 9], [3, 6, 0, 7, 1, 5, 2, 4]), []),
+])
+def test_bridge_in_patch_leaves_bonds(name, args, zero):
+    b = _entangled_bridge(np.random.default_rng(3), [q for q in range(12) if q not in zero])
+    before, stats = np.array(b.out_ket()), (b.bond, b.flushes, b.truncations)
+    getattr(b, name)(*args)
+    assert (b.bond, b.flushes, b.truncations) == stats
+    want = _apply_ref(name, args, before)
+    assert abs(np.vdot(want, b.out_ket())) ** 2 > 1 - 1e-3
+    # Later bridged gates need an intact canonical form.
+    ref = QrackSimulator(12)
+    ref.in_ket([complex(x) for x in want])
+    for c, t in ((2, 9), (7, 0)):
+        b.cx(c, t)
+        ref.mcx([c], t)
+    assert abs(np.vdot(np.array(ref.out_ket()), b.out_ket())) ** 2 > 1 - 1e-3
+
+
+@_native
+@pytest.mark.parametrize("patches,wrap", [(2, False), (3, False), (3, True)])
+def test_bridge_multi_qubit_gates(patches, wrap):
+    rng = np.random.default_rng(patches)
+    b, s = QrackBridge(8, max_bonds=8, patches=patches, wrap=wrap, seed=1), QrackSimulator(8)
+    phase = [1, 0, 0, cmath.exp(0.7j)]
+    for name, args in (
+        ("mcx", ([0, 5], 3)), ("mcz", ([7, 1, 4], 2)), ("macy", ([6, 0], 7)), ("ucmtrx", ([0, 3, 6], phase, 5, 5)),
+        ("mch", ([1, 7], 4)), ("mcu", ([2, 6], 0, 0.3, 1.1, -0.4, 0.2)), ("cswap", ([0], 3, 7)),
+        ("acswap", ([5, 1], 0, 6)), ("phase_parity", (0.9, [0, 2, 3, 7])), ("qft", ([6, 1, 0, 4, 3],)),
+        ("iqft", ([0, 1, 2, 3, 4, 5, 6, 7],)), ("multiplex1_mtrx", ([1, 6], 3, [1, 0, 0, 1] + phase * 3)),
+    ):
+        for q in range(8):
+            a = rng.uniform(0, 2 * math.pi, 3)
+            b.u(q, *a)
+            s.u(q, *a)
+        getattr(b, name)(*args)
+        getattr(s, name)(*args)
+    assert abs(np.vdot(np.array(s.out_ket()), b.out_ket())) ** 2 > 1 - 1e-3
+
+
+@_native
+def test_bridge_deferred_alu():
+    b = _entangled_bridge(np.random.default_rng(4), list(range(9)), n=9, patches=3)
+    b.prob(8)
+    b.alu_deferred = True
+    before = np.array(b.out_ket())
+    args = ([2, 3, 6], [3, 6, 0, 7, 1, 5, 2, 4])
+    b.hash(*args)
+    assert abs(np.vdot(_apply_ref("hash", args, before), b.out_ket())) ** 2 > 1 - 1e-3
