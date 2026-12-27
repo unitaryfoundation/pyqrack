@@ -8,8 +8,11 @@
 # qubit_count % patches blocks get one more), each simulated exactly by its own Qrack engine. Patches
 # sit on a 1D chain (a ring with wrap=True and 3+ patches) and share "bond" qubits only with their
 # nearest neighbours: the state is a matrix-product state whose sites are whole state-vector simulators.
-# Gates within a patch run natively. A gate between patches is split exactly into at most 4 products of
-# one-qubit operators and applied to the patch tensors on the host, growing the bonds there; each cut is
+# Gates within a patch, including multiply-controlled gates and arithmetic, run natively, and leave every bond as it
+# was. A two-qubit gate between patches is split exactly into at most 4 products of
+# one-qubit operators and applied to the patch tensors on the host, growing the bonds there; a multiply-controlled
+# gate or an addition over any number of patches is a sum of 2 products at each cut (4, for a controlled addition),
+# so it costs about as much as a CNOT over the same cuts. Each cut is
 # then recompressed to at most 2^max_bonds Schmidt components (greedy, or Born-rule groups) before being
 # written back, so patch engines never need ancilla qubits beyond their bonds.
 #
@@ -30,6 +33,7 @@ import numpy as np
 
 from .qrack_system import Qrack
 from .qrack_gate_alu import QrackGateAlu
+from .qrack_simulator import QrackSimulator
 
 _IS_QISKIT_AVAILABLE = True
 try:
@@ -61,14 +65,20 @@ def _ulonglong_byref(a):
     return (ctypes.c_ulonglong * len(a))(*a)
 
 
+# Does the loaded Qrack library have QBridge's multi-qubit gates, and its ALU?
+_HAS_NATIVE_MULTI = hasattr(Qrack.qrack_lib, "qbridge_ucmtrx")
+_HAS_NATIVE_ALU = hasattr(Qrack.qrack_lib, "qbridge_mcadd")
+
+
 class QrackBridge(QrackGateAlu):
     """Bridged patching on native Qrack patches (see module docstring).
 
-    Has QrackSimulator's ALU API (add, mul, muln, pown, lda, ...), by gate decomposition (see
-    pyqrack.qrack_gate_alu): multiply-controlled gates whose qubits share a patch run natively in that patch, and
-    the rest are lowered to Toffolis and CNOTs. Set alu_deferred = True to run each ALU call as one deferred()
-    block (truncating once, at its end); it is off by default, because QBridge's deferred path currently loses
-    fidelity on long blocks and can crash in out_ket() after a mid-circuit measurement.
+    Has QrackSimulator's ALU API (add, mul, muln, pown, lda, ...). A call whose qubits all share one patch runs on
+    that patch's native ALU, without affecting any bond. add, sub, mcadd and mcsub are also native across patches,
+    in one sweep, if the register runs through its patches in order (its controls can be anywhere). Every other call
+    is decomposed (see pyqrack.qrack_gate_alu) into those additions and multiply-controlled gates. Set
+    alu_deferred = True to run each decomposed call as one deferred() block, which truncates once, at its end.
+    (With a Qrack library that predates QBridge's ALU, every call is decomposed into Toffolis and CNOTs.)
 
     For expected XEB across different 2D nearest-neighbor experiments, see the data set, regression model,
     and calculator at https://tinyurl.com/qrackacexeb.
@@ -239,7 +249,7 @@ class QrackBridge(QrackGateAlu):
         self.mtrx(_ADJT, q)
 
     # --- controlled gates, local or bridged ----------------------------------
-    # One control across patches; several controls only when all qubits share a patch.
+    # Any number of controls, in any patches (with older Qrack libraries, one control across patches).
 
     def mcmtrx(self, c, m, t):
         Qrack.qrack_lib.qbridge_mcmtrx(self.bid, len(c), _ulonglong_byref(c), _mtrx_byref(m), t)
@@ -255,6 +265,66 @@ class QrackBridge(QrackGateAlu):
     def macx(self, c, t): self.macmtrx(c, _X, t)
     def macy(self, c, t): self.macmtrx(c, _Y, t)
     def macz(self, c, t): self.macmtrx(c, _Z, t)
+
+    def mch(self, c, t): self.mcmtrx(c, _H, t)
+    def mcs(self, c, t): self.mcmtrx(c, _S, t)
+    def mct(self, c, t): self.mcmtrx(c, _T, t)
+    def mcadjs(self, c, t): self.mcmtrx(c, _ADJS, t)
+    def mcadjt(self, c, t): self.mcmtrx(c, _ADJT, t)
+    def mach(self, c, t): self.macmtrx(c, _H, t)
+    def macs(self, c, t): self.macmtrx(c, _S, t)
+    def mact(self, c, t): self.macmtrx(c, _T, t)
+    def macadjs(self, c, t): self.macmtrx(c, _ADJS, t)
+    def macadjt(self, c, t): self.macmtrx(c, _ADJT, t)
+
+    @staticmethod
+    def _cu_mtrx(th, ph, la, gm):
+        c, s = math.cos(th / 2), math.sin(th / 2)
+        g = cmath.exp(1j * gm)
+        return [g * c, -g * s * cmath.exp(1j * la), g * s * cmath.exp(1j * ph), g * c * cmath.exp(1j * (ph + la))]
+
+    def mcu(self, c, t, th, ph, la, gm=0.0): self.mcmtrx(c, QrackBridge._cu_mtrx(th, ph, la, gm), t)
+    def macu(self, c, t, th, ph, la, gm=0.0): self.macmtrx(c, QrackBridge._cu_mtrx(th, ph, la, gm), t)
+
+    def ccx(self, a, b, t): self.mcx([a, b], t)
+    def ccz(self, a, b, t): self.mcz([a, b], t)
+
+    def _native_multi(self, name, *args):
+        if not _HAS_NATIVE_MULTI:
+            raise RuntimeError("The loaded Qrack library predates QBridge's %s." % name)
+        getattr(Qrack.qrack_lib, "qbridge_" + name)(self.bid, *args)
+        self._throw_if_error()
+
+    def ucmtrx(self, c, m, t, p):
+        """Apply m to t where controls c match permutation p (bit i of p: required value of c[i])."""
+        self._native_multi("ucmtrx", len(c), _ulonglong_byref(c), _mtrx_byref(m), t, p)
+
+    def multiplex1_mtrx(self, c, t, m):
+        """Apply the 2x2 matrix m[4 * p : 4 * p + 4] to t, for each permutation p of the controls c."""
+        if len(m) < (4 << len(c)):
+            raise ValueError("Multiplex matrix 'm' must contain at least (4 * 2 ** len(c)) elements.")
+        flat = [x for z in m for x in (complex(z).real, complex(z).imag)]
+        self._native_multi("multiplex1_mtrx", len(c), _ulonglong_byref(c), t, (ctypes.c_double * len(flat))(*flat))
+
+    def cswap(self, c, a, b):
+        """Swap a and b, controlled on all of c."""
+        self._native_multi("cswap", len(c), _ulonglong_byref(c), a, b)
+
+    def acswap(self, c, a, b):
+        """Swap a and b, if all of c are |0>."""
+        self._native_multi("acswap", len(c), _ulonglong_byref(c), a, b)
+
+    def phase_parity(self, la, q):
+        """Relative phase e^(i * la) on odd parity of qubits q (in any patches; one sweep)."""
+        self._native_multi("phase_parity", la, len(q), _ulonglong_byref(q))
+
+    def qft(self, qs):
+        """Quantum Fourier transform, as QrackSimulator.qft() (across patches: at most one sweep per qubit)."""
+        self._native_multi("qft", len(qs), _ulonglong_byref(qs))
+
+    def iqft(self, qs):
+        """Inverse of qft()."""
+        self._native_multi("iqft", len(qs), _ulonglong_byref(qs))
 
     def cx(self, a, b): self.mcx([a], b)
     def cy(self, a, b): self.mcy([a], b)
@@ -280,8 +350,12 @@ class QrackBridge(QrackGateAlu):
 
     # --- ALU host hooks (see pyqrack.qrack_gate_alu) ---------------------------
 
-    # Run each ALU call as one deferred() block? (See the class docstring for why this is off by default.)
+    # Run each decomposed ALU call as one deferred() block? (Bonds then grow without limit until its end.)
     alu_deferred = False
+
+    # Use the patch engines' native ALU? (False decomposes every call other than additions, e.g. for A/B timing: on a CPU,
+    # gates can be faster for registers of a few qubits.)
+    alu_native = True
 
     def _alu_context(self):
         return self.deferred() if self.alu_deferred else contextlib.nullcontext()
@@ -289,11 +363,111 @@ class QrackBridge(QrackGateAlu):
     def _alu_patch_of(self, q):
         return self.side[q][0]
 
+    def _alu_is_ordered(self, q):
+        """Does register q run through its patches in order, so its carry crosses each cut at most once?"""
+        p = [self.side[x][0] for x in q]
+        if self.ring and len(set(p)) > 1:
+            # The library takes the shortest arc; accept only what cannot depend on that.
+            return len(set(p)) == 2 and sum(x != y for x, y in zip(p, p[1:])) == 1
+        return p == sorted(p) or p == sorted(p, reverse=True)
+
+    @staticmethod
+    def _alu_trim(a, bits):
+        a %= 1 << len(bits)
+        low = (a & -a).bit_length() - 1 if a else len(bits)
+        return a >> low, list(bits[low:])
+
+    def _alu_native(self, method, qubits, args):
+        if not _HAS_NATIVE_ALU or not qubits:
+            return False
+        is_add = method in ("add", "sub", "mcadd", "mcsub")
+        if is_add:
+            # Bits below the lowest set bit of the constant are not involved.
+            a, bits = self._alu_trim(int(args[0]), args[-1])
+            controls = list(args[1]) if method.startswith("mc") else []
+            if not a:
+                return True
+            qubits, args = controls + bits, (a, controls, bits)
+        elif not self.alu_native:
+            return False
+        if len({self.side[q][0] for q in qubits}) > 1 and not (is_add and self._alu_is_ordered(args[-1])):
+            return False
+
+        def reg(q):
+            return len(q), _ulonglong_byref(q)
+
+        def longs(*v):
+            n = max(1, max((x.bit_length() + 63) // 64 for x in v))
+            return (n, *[_ulonglong_byref([(x >> (64 * i)) & ((1 << 64) - 1) for i in range(n)]) for x in v])
+
+        def table(qv, t, n_index):
+            if len(t) < (1 << n_index):
+                raise ValueError("%s() needs a table of %d entries." % (method, 1 << n_index))
+            mask = (1 << len(qv)) - 1
+            return QrackSimulator._to_ubyte(len(qv), [int(x) & mask for x in t])
+
+        name = method
+        if is_add:
+            a, c, q = args
+            name = method if method.startswith("mc") else "mc" + method
+            out = (*longs(a), *reg(c), *reg(q))
+        elif method in ("adds", "subs"):
+            a, s, q = args
+            out = (*longs(int(a) % (1 << len(q))), s, *reg(q))
+        elif method in ("mul", "div", "mcmul", "mcdiv"):
+            a, c, q, o = args if method.startswith("mc") else (args[0], [], *args[1:])
+            name = method if method.startswith("mc") else "mc" + method
+            if a < 0:
+                return False
+            out = (*longs(int(a)), *reg(c), *reg(q), _ulonglong_byref(o))
+        elif method in ("muln", "divn", "pown", "mcmuln", "mcdivn", "mcpown"):
+            a, c, m, q, o = args if method.startswith("mc") else (args[0], [], *args[1:])
+            name = method if method.startswith("mc") else "mc" + method
+            QrackGateAlu._alu_check_modn(m, o)
+            aa, mm = int(a) % int(m), int(m)
+            if a == 1:
+                aa = 1  # (As QrackSimulator, even if m == 1)
+            na, pa, pm = longs(aa, mm)
+            out = (na, pa, *reg(c), pm, *reg(q), _ulonglong_byref(o))
+        elif method == "lda":
+            qi, qv, t = args
+            out = (*reg(qi), *reg(qv), table(qv, t, len(qi)))
+        elif method in ("adc", "sbc"):
+            s, qi, qv, t = args
+            out = (s, *reg(qi), *reg(qv), table(qv, t, len(qi)))
+        elif method == "hash":
+            q, t = args
+            out = (*reg(q), table(q, t, len(q)))
+        else:
+            return False
+        getattr(Qrack.qrack_lib, "qbridge_" + name)(self.bid, *out)
+        self._throw_if_error()
+        return True
+
+    def _alu_add_const(self, a, bits, controls=(), perm=None):
+        # The building block of every decomposed ALU call: one native controlled addition, if possible.
+        controls = list(controls)
+        a, bits = self._alu_trim(a, bits)
+        if not a:
+            return
+        if not _HAS_NATIVE_ALU or not self._alu_is_ordered(bits):
+            super()._alu_add_const(a, bits, controls, perm)
+            return
+        flips = [] if perm is None else [c for i, c in enumerate(controls) if not ((perm >> i) & 1)]
+        for q in flips:
+            self.x(q)
+        self._alu_native("mcadd", controls + bits, (a, controls, bits))
+        for q in flips:
+            self.x(q)
+
     def _alu_phase(self, theta, q):
         self.mtrx([1, 0, 0, cmath.exp(1j * theta)], q)
 
     def _alu_mcx_native(self, c, t):
-        # QBridge runs multiply-controlled gates natively when every qubit shares a patch.
+        # QBridge runs any multiply-controlled gate as one operation. (Older versions: only within one patch.)
+        if _HAS_NATIVE_MULTI:
+            self.mcx(c, t)
+            return True
         p = self.side[t][0]
         if len(c) > 1 and all(self.side[x][0] == p for x in c):
             self.mcx(c, t)
@@ -442,8 +616,8 @@ class QrackBridge(QrackGateAlu):
         controls, target = qubits[:-1], qubits[-1]
         if len(controls) != op.num_ctrl_qubits:
             return False
-        if len(controls) > 1 and len({self.patch_of(q) for q in qubits}) > 1:
-            # QBridge accepts several controls only when every qubit shares one patch.
+        if not _HAS_NATIVE_MULTI and len(controls) > 1 and len({self.patch_of(q) for q in qubits}) > 1:
+            # Older versions of QBridge accept several controls only when every qubit shares one patch.
             return False
         QrackBridge._qiskit_check_bound(op)
         m = self._qiskit_1q_matrix(op.base_gate)
@@ -516,6 +690,8 @@ class QrackBridge(QrackGateAlu):
         elif name == "fsim":
             th, ph = QrackBridge._qiskit_float_params(op)
             self.fsim(th, ph, *qubits)
+        elif name == "cswap" and _HAS_NATIVE_MULTI and op.ctrl_state == 1:
+            self.cswap(qubits[:1], *qubits[1:])
         elif self._qiskit_controlled(op, qubits):
             pass
         elif op.definition is not None:
@@ -621,9 +797,9 @@ class QrackBridge(QrackGateAlu):
         """Apply a Qiskit QuantumCircuit to this bridge and sample its measurements.
 
         Gates run natively where QrackBridge has a coupler: any single-qubit gate; any controlled
-        single-qubit gate (one control across patches, several within one patch; open controls use
-        macmtrx); swap, iswap, iswap_dg and fsim between any qubits. Anything else, including
-        multi-control gates that span patches, is expanded through its Qiskit definition. The circuit
+        single-qubit gate, with any number of open or closed controls in any patches; cswap, swap, iswap,
+        iswap_dg and fsim between any qubits. Anything else is expanded through its Qiskit definition.
+        (Older Qrack libraries also expand multi-control gates that span patches.) The circuit
         qubit i is logical qubit i. Use qiskit.providers.qrack.QrackBridgeSimulator for transpilation.
 
         Terminal measurements only: the circuit is applied to this bridge once and its measured qubits
@@ -725,5 +901,5 @@ class QrackBridge(QrackGateAlu):
             "id", "u", "u1", "u2", "u3", "p", "rx", "ry", "rz", "r", "h", "x", "y", "z",
             "s", "sdg", "sx", "sxdg", "t", "tdg",
             "cx", "cy", "cz", "ch", "cp", "crx", "cry", "crz", "cu", "cu1", "cu3", "csx",
-            "ccx", "ccz", "mcx", "mcp", "swap", "iswap", "iswap_dg", "fsim", "measure", "reset",
+            "ccx", "ccz", "mcx", "mcp", "cswap", "swap", "iswap", "iswap_dg", "fsim", "measure", "reset",
         ]
