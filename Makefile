@@ -30,7 +30,7 @@ build-deps:
 	rm -rf pyqrack/qrack_system/qrack_cl_precompile
 ifneq ($(OS),Windows_NT)
 ifeq ($(QRACK_PRESENT),)
-	git clone https://github.com/unitaryfund/qrack.git; cd qrack; git checkout 86d3637885949800c2d60e8f8281a496463f4061; cd ..
+	git clone https://github.com/unitaryfund/qrack.git; cd qrack; git checkout 972edb2c2232a72431d227b4ebc1aba8c5cdd438; cd ..
 endif
 	mkdir -p qrack/build
 ifeq ($(UNAME_S),Linux)
