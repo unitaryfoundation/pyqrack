@@ -91,6 +91,9 @@ class QrackBridge(QrackGateAlu):
         patches: number of patches (default 2: one cut, all-to-all coupling)
         wrap: close the patch chain into a ring (3+ patches)
         lazy_bonds: extra bond qubits a cut may buffer before a truncating sweep (0 = eager)
+        fit_sweeps: after a sweep truncates 2 cuts or more, refit the patches to the state from before it, in up to
+            this many round trips (0 = off). Use it with lazy_bonds, and 3 or more patches: one cut alone is already
+            truncated optimally. The state from before truncation stays in host memory for it.
         max_patch_qubits: optional cap on any patch's total width that also forces a sweep
         is_*: engine layers for every patch, as for QrackSimulator
     """
@@ -114,11 +117,12 @@ class QrackBridge(QrackGateAlu):
         is_paged=True,
         is_cpu_gpu_hybrid=True,
         is_gpu=True,
+        fit_sweeps=0,
     ):
         self.bid = None
         if _clone is not None:
             self.bid = Qrack.qrack_lib.init_qbridge_clone(_clone.bid)
-            for k in ("n", "P", "ring", "max_bonds", "lazy_bonds", "max_patch_qubits", "truncation"):
+            for k in ("n", "P", "ring", "max_bonds", "lazy_bonds", "max_patch_qubits", "truncation", "fit_sweeps"):
                 setattr(self, k, getattr(_clone, k))
             self._throw_if_error()
             self._partition()
@@ -129,6 +133,11 @@ class QrackBridge(QrackGateAlu):
             raise ValueError("need 1 <= patches <= qubit_count")
         if lazy_bonds < 0:
             raise ValueError("lazy_bonds must be >= 0")
+        if fit_sweeps < 0:
+            raise ValueError("fit_sweeps must be >= 0")
+        if fit_sweeps and not hasattr(Qrack.qrack_lib, "qbridge_set_fit_sweeps"):
+            raise RuntimeError("fit_sweeps needs a newer Qrack library.")
+        self.fit_sweeps = fit_sweeps
         self.n = qubit_count
         self.P = patches
         self.ring = bool(wrap) and patches >= 3
@@ -157,6 +166,9 @@ class QrackBridge(QrackGateAlu):
             is_gpu,
         )
         self._throw_if_error()
+        if fit_sweeps:
+            Qrack.qrack_lib.qbridge_set_fit_sweeps(self.bid, fit_sweeps)
+            self._throw_if_error()
         self._partition()
 
     def _partition(self):
