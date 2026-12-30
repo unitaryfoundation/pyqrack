@@ -1493,6 +1493,9 @@ class QrackSystem:
         for fn in ("qbridge_begin_deferred", "qbridge_end_deferred", "qbridge_flush"):
             getattr(self.qrack_lib, fn).restype = None
             getattr(self.qrack_lib, fn).argtypes = [c_ulonglong]
+        if hasattr(self.qrack_lib, "qbridge_set_fit_sweeps"):
+            self.qrack_lib.qbridge_set_fit_sweeps.restype = None
+            self.qrack_lib.qbridge_set_fit_sweeps.argtypes = [c_ulonglong, c_ulonglong]
         self.qrack_lib.qbridge_measure_shots.restype = None
         self.qrack_lib.qbridge_measure_shots.argtypes = [
             c_ulonglong,
