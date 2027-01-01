@@ -37,6 +37,7 @@ import numpy as np
 
 from .pauli import Pauli
 from .qrack_simulator import QrackSimulator
+from .qrack_system import Qrack
 
 _SQ = 1 / math.sqrt(2)
 _X = [0, 1, 1, 0]
@@ -123,6 +124,16 @@ class QrackAceLiveBackend:
         self.bonds = {}  # bond id -> {patch: index}
         self._version = [0] * len(width)
         self._cache = {}
+        
+        if Qrack.fppow < 5:
+            self._epsilon = 2**-11
+            self._ps_epsilon = 2**-6
+        elif Qrack.fppow > 5:
+            self._epsilon = 2**-54
+            self._ps_epsilon = 2**-27
+        else:
+            self._epsilon = 2**-24
+            self._ps_epsilon = 2**-12
 
     def clone(self):
         return QrackAceLiveBackend(to_clone=self)
@@ -298,7 +309,14 @@ class QrackAceLiveBackend:
                     for s in (a, b):
                         i, j = other[0][s], leg[0][s]
                         self.sim[s].mcx([i], j)
-                        self.sim[s].force_m(j, c)
+                        p_j = self.sim[s].prob(j)
+                        if not c:
+                            p_j = 1.0 - p_j
+                        if p_j <= self._ps_epsilon:
+                           if self.sim[s].m(j) != c:
+                               self.sim[s].x(j)
+                        else:
+                            self.sim[s].force_m(j, c)
                         if (q is not None) and (self.loc[q][0] == s):
                             # This is the logical qubit itself, not a replica.
                             self.sim[s].mcx([i], j)
